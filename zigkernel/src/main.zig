@@ -1,0 +1,169 @@
+//! `zigkernel` — Native Zig Jupyter Kernel (Phase 2: Stateless Zig Execution).
+//!
+//! Usage:
+//!   zigkernel <connection_file>
+//!   zigkernel -f <connection_file>
+//!   zigkernel --zig <zig_path> <connection_file>
+//!   zigkernel --install [--dir <kernels_dir>]
+//!   zigkernel --version
+//!   zigkernel --help
+
+const std = @import("std");
+const Io = std.Io;
+
+pub const zmq = @import("zmq.zig");
+pub const protocol = @import("protocol.zig");
+pub const wrapper = @import("wrapper.zig");
+pub const executor = @import("executor.zig");
+pub const kernel = @import("kernel.zig");
+pub const install = @import("install.zig");
+
+pub const version_string = "0.2.0";
+
+fn printUsage(w: *Io.Writer) !void {
+    try w.writeAll(
+        \\zigkernel — Native Zig Jupyter Kernel (Phase 2)
+        \\
+        \\Usage:
+        \\  zigkernel <connection_file>              Start kernel using Jupyter connection JSON
+        \\  zigkernel -f <connection_file>           Start kernel (ipykernel-compatible flag)
+        \\  zigkernel --zig <path> <connection_file> Start kernel using an explicit zig binary
+        \\  zigkernel --install [--dir <path>]       Write Jupyter kernelspec (zig/kernel.json)
+        \\  zigkernel --version                      Show kernel and protocol version
+        \\  zigkernel --help                         Show this help message
+        \\
+    );
+    try w.flush();
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+
+    var stdout_buf: [2048]u8 = undefined;
+    var stdout_w = Io.File.stdout().writerStreaming(io, &stdout_buf);
+    const stdout = &stdout_w.interface;
+
+    var stderr_buf: [2048]u8 = undefined;
+    var stderr_w = Io.File.stderr().writerStreaming(io, &stderr_buf);
+    const stderr = &stderr_w.interface;
+
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len <= 1) {
+        try printUsage(stderr);
+        std.process.exit(2);
+    }
+
+    var do_install = false;
+    var custom_install_dir: ?[]const u8 = null;
+    var zig_override: ?[]const u8 = null;
+    var conn_file_path: ?[]const u8 = null;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try printUsage(stdout);
+            return;
+        } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v")) {
+            try stdout.print(
+                "zigkernel {s} (Jupyter protocol {s}, Zig 0.17.1)\n",
+                .{ version_string, protocol.protocol_version },
+            );
+            try stdout.flush();
+            return;
+        } else if (std.mem.eql(u8, arg, "--install")) {
+            do_install = true;
+        } else if (std.mem.eql(u8, arg, "--dir")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("error: --dir requires a path argument\n");
+                try stderr.flush();
+                std.process.exit(2);
+            }
+            custom_install_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--zig")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("error: --zig requires a path argument\n");
+                try stderr.flush();
+                std.process.exit(2);
+            }
+            zig_override = args[i];
+        } else if (std.mem.eql(u8, arg, "-f")) {
+            i += 1;
+            if (i >= args.len) {
+                try stderr.writeAll("error: -f requires a connection file path\n");
+                try stderr.flush();
+                std.process.exit(2);
+            }
+            conn_file_path = args[i];
+        } else if (!std.mem.startsWith(u8, arg, "-") and conn_file_path == null) {
+            conn_file_path = arg;
+        } else {
+            try stderr.print("error: unrecognized argument '{s}'\n", .{arg});
+            try stderr.flush();
+            std.process.exit(2);
+        }
+    }
+
+    if (do_install) {
+        const exe_path = try std.process.executablePathAlloc(io, gpa);
+        defer gpa.free(exe_path);
+
+        const default_dir: ?[]u8 = if (custom_install_dir == null)
+            try install.resolveDefaultKernelsDir(gpa, init.environ_map)
+        else
+            null;
+        defer if (default_dir) |d| gpa.free(d);
+
+        const kernels_dir = custom_install_dir orelse default_dir.?;
+        const installed_json = try install.installKernelSpec(gpa, io, exe_path, kernels_dir);
+        defer gpa.free(installed_json);
+
+        try stdout.print("Installed Zig Jupyter kernelspec: {s}\n", .{installed_json});
+        try stdout.print("  executable: {s}\n", .{exe_path});
+        try stdout.flush();
+        return;
+    }
+
+    const cf_path = conn_file_path orelse {
+        try stderr.writeAll("error: missing connection file path\n");
+        try printUsage(stderr);
+        std.process.exit(2);
+    };
+
+    var parsed_cfg = protocol.parseConnectionFile(gpa, io, cf_path) catch |err| {
+        try stderr.print("error: failed to load connection file '{s}': {s}\n", .{ cf_path, @errorName(err) });
+        try stderr.flush();
+        std.process.exit(1);
+    };
+    defer parsed_cfg.deinit();
+
+    const k = kernel.Kernel.start(
+        gpa,
+        io,
+        parsed_cfg.value,
+        .{
+            .environ_map = init.environ_map,
+            .zig_exe_override = zig_override,
+        },
+    ) catch |err| {
+        try stderr.print("error: failed to start kernel: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        std.process.exit(1);
+    };
+    defer k.deinit();
+
+    try k.run();
+}
+
+test {
+    _ = zmq;
+    _ = protocol;
+    _ = wrapper;
+    _ = executor;
+    _ = kernel;
+    _ = install;
+}

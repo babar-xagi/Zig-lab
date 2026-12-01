@@ -1,0 +1,285 @@
+# ⚡ ZigKernel — Zig-First Native Jupyter Kernel Roadmap
+
+> 🧭 **Zig-First Architecture Plan**  
+> Target Toolchain: **Zig `0.17.1`** (confirmed via `zig version`)  
+> Fast-Path Platform: **Linux x86_64** (or **WSL2** on Windows)
+
+---
+
+## 🔥 Your Hot-Reload Idea: Right, with Corrections
+
+- 🧩 **You need two long-lived processes.** A *compiler daemon* keeps Zig's incremental state warm, which gives you speed. A *worker* keeps your variables alive, which gives you state. Together they are your **"live server"**.
+- ⏱️ **"Instant" will not be 0 ms.** Zig is compiled, with no interpreter or JIT. A Zig core developer says a rebuild with no code changes usually takes single-digit milliseconds. Real edits cost more, so aim for a fraction of a second and measure.
+- ⚙️ **Incremental compilation is still narrow.** Most `x86_64` Linux projects can use it through `zig build -fincremental --watch`. Using it without `--watch`, a Mach-O linker, and a self-hosted `aarch64` backend are listed as future work. It speeds up Debug builds, not optimized ones. So Linux `x86_64` (or WSL2 on Windows) is your fast path.
+- 🔁 **Zig has no built-in hot swap.** Live code swapping is not in the 0.17 release notes, so your kernel loads each rebuilt shared library into the worker itself.
+- 💾 **Reloading erases state** unless you design for it (see **Phase 4**).
+
+> 💡 *"Fastest"* here means **fastest edit-to-result time**. If heavy cells must also *run* fast, add a release-mode magic later (`%%release`).
+
+---
+
+## 🏗️ What "Built with Zig" Means
+
+```text
+JupyterLab
+   │ ZeroMQ (JSON messages)
+   ▼
+zigkernel (Zig binary)
+   protocol · cell parser · session
+   │
+   ├─► compiler daemon (child process)
+   │     zig build -fincremental --watch
+   │
+   └─► zigkernel-worker (Zig, child)
+         loads a copy of session.so,
+         runs the cell, keeps variables
+```
+
+- 🧠 **`zigkernel`** speaks the Jupyter protocol and supervises the other two processes. It parses cells in-process with `std.zig.Ast`, which is a real Zig parser in the standard library.
+- 🛡️ **`zigkernel-worker`** loads each rebuilt cell library and calls it. It is a separate process, so a crashing cell can't kill the kernel.
+- 📦 **`kernel_rt.zig`** is a tiny module every cell imports (`print`, `display`, variable slots).
+- 🐍 **Python's job shrinks to dev tooling.** `uv` runs JupyterLab and the conformance tests. Jupyter just launches your binary from `kernel.json`.
+
+---
+
+## 📚 Learn These Zig 0.16 / 0.17 Changes First
+
+Older tutorials will mislead you here:
+
+- 🔌 **I/O as an Interface (`std.Io`)**: Introduced in Zig 0.16. Files, sockets, processes, clocks, randomness, and concurrency now take an `io` value.
+- 🚀 **"Juicy Main" (`std.process.Init`)**: `main` can accept a `std.process.Init` providing your allocator, `io`, args, and environment. The environment is no longer a global, and `argv[0]` is looked up in the `PATH` of the map you pass.
+- 🔧 **`@cImport` Removed**: C code now comes in through the official `translate-c` package. You need that for `libzmq`.
+- 🏷️ **Module & Naming Updates**: `std.builtin` is deprecated in favor of `std.lang`, and optimize-mode names changed.
+- 📖 **Source of Truth**: Prefer the official release notes and `zig std` docs for your exact version over older posts.
+
+### Starting Point (0.16-style API — confirm exact names in 0.17 docs)
+
+```zig
+const std = @import("std");
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "zig", "version" },
+        .environ_map = init.environ_map, // so PATH is found
+        .stdout = .pipe,
+    });
+    // read child.stdout first, THEN wait: wait() closes the pipes
+    _ = try child.wait(io);
+}
+```
+
+> ⚠️ `Child.wait` closes the pipes, so always **read to the end of the stream before calling it**.
+
+---
+
+## 🗺️ Roadmap (Rough, Part-Time Estimates)
+
+### 📏 Phase 0: Measure, and Learn the New `std` *(3–5 days — Completed)*
+
+- [x] **Benchmark compilation speeds**:
+  - Time `zig run` on hello world (cold and warm).
+  - Time `zig build-lib -dynamic` on a one-function file.
+  - Time a tiny `build.zig` project under `zig build -fincremental --watch` that you edit by hand.
+  - These numbers establish your speed budget (a first target is **under ~300 ms** for a small edit; achieved **26.5–37.4 ms** end-to-end with sparse-aware copying — see `experiments/phase0/RESULTS.md`).
+- [x] **Prove the hot-reload loop without Jupyter**:
+  - Write a small Zig host that loads a rebuilt `.so` and calls an exported function in a loop (`std.DynLib` or libc `dlopen`; check `zig std`).
+- [x] **Investigate build completion detection**:
+  - Find out how the kernel learns *"build finished or failed"*.
+  - Watch the daemon's output, or try the build server protocol (`--listen=-`), which reports when build steps start and finish and which files they generated.
+  - Test whether `--listen=-` works together with `--watch`. *(Confirmed incompatible as CLI flags; `--listen=-` enables watching via BSP `BuildSteps{ .flags = .{ .watch = true } }`.)*
+- [x] **Practice three core `std` primitives**:
+  - Spawn a child process and read its pipes without deadlock.
+  - Parse JSON with `std.json`.
+  - Compute an HMAC-SHA256 with `std.crypto`.
+
+> ✅ **Done when:** the timings are written down, the reload loop works, and you can spawn and read a child.
+
+---
+
+### 🔌 Phase 1: Native Protocol Skeleton *(1–2 weeks — Code & Wire Tests Complete)*
+
+**Goal:** JupyterLab shows a **"Zig"** kernel that echoes your cell text.
+
+- [x] **Connection file parsing**: Parse the Jupyter connection JSON (`ip`, `ports`, `key`, `transport`, `signature_scheme`) in `zigkernel/src/protocol.zig`.
+- [x] **ZeroMQ transport**: Implemented pure-Zig ZMTP 3.1/3.0 (`NULL` security mechanism) directly in `zigkernel/src/zmq.zig` (zero C/`libzmq` dependencies; handles `ROUTER`, `PUB`, `REP`, ZMTP 3.0 & 3.1 subscriptions, `PING`/`PONG`, `TCP_NODELAY`, and 4 KiB stack-buffered single-write multipart batching).
+- [x] **Wire format & sockets**:
+  - Five sockets: `shell`, `control`, and `stdin` are `ROUTER`; `iopub` is `PUB`; `heartbeat` is a `REP` echo.
+  - Messages are multipart frames with the `<IDS|MSG>` delimiter, constant-time HMAC-SHA256 signature verification/signing, then `header`, `parent_header`, `metadata`, and `content`.
+- [x] **Minimum Jupyter Messaging Spec (v5.5)**:
+  - Implemented `execute_request` / `execute_reply` (echo mode + `execute_input` + `stream`), `kernel_info_request` / `kernel_info_reply`, `comm_info_request`, `is_complete_request`, plus `status` (`busy` / `idle`).
+  - Added `shutdown_request` and `interrupt_request` on `control` (and `shell`).
+- [x] **Concurrency & IDs**:
+  - Dedicated OS threads per socket/accept loop (`control` + `shell` + `hb` + `iopub` + `stdin`) with deterministic `shutdown()`-based teardown and zero memory leaks.
+  - Cryptographically random UUIDv4 message IDs via `std.Io.randomSecure` and UTC ISO-8601 timestamps via `std.Io.Clock.real`.
+- [x] **Installer CLI**: Added `zigkernel --install` (plus `--dir`, `--version`, `--help`, `-f`) in `zigkernel/src/install.zig` and `zigkernel/src/main.zig`.
+- [ ] **Live JupyterLab & `jupyter_kernel_test` verification**: Verified via 11 Zig tests + independent Python ZMTP 3.1/Jupyter v5.5 protocol suite (`zigkernel/tests/test_phase1_protocol.py`); run `uv run jupyter lab` and `zigkernel/tests/test_jupyter_conformance.py` once JupyterLab + `jupyter-kernel-test` are synced via `uv`.
+
+> ✅ **Done when:** `jupyter lab` lists `"Zig"`, a cell returns an echo with `busy`/`idle`, and the `jupyter_kernel_test` basics pass (run through `uv`).
+
+---
+
+### ▶️ Phase 2: Run Zig Code, Stateless *(3–5 days — Completed)*
+
+- [x] **Source wrapping**: Turn each `execute_request` into a temporary `cell.zig` on tmpfs (`/dev/shm/zigkernel-<id>/`, fallback `/tmp`) via `zigkernel/src/wrapper.zig`. Cells with top-level `pub fn main` run verbatim (`header_lines = 0`), declaration-only cells append `pub fn main() void {}` (`header_lines = 0`), and body-only cells get a fixed 2-line header (`const std = @import("std");\npub fn main() !void {\n`).
+- [x] **Concurrent output streaming**: Build in Debug (the default, reusing a persistent session `.zig-cache`) via `zigkernel/src/executor.zig` and run with piped `stdout`/`stderr`. Forward output live as Jupyter `stream` messages while running, reading `stdout` on a dedicated thread and `stderr` concurrently with a 16 KiB rolling tail for error/panic classification; Linux `pidfd_open` + `pidfd_send_signal` (fallback `kill`) terminates the child immediately on interrupt.
+- [x] **Error line mapping**: Convert compile errors (`CompileError`) and runtime failures (`ZigError`, `Panic`, `KeyboardInterrupt`, `Signal`, `RuntimeError`) into Jupyter `error` messages, stripping temporary session paths to `cell.zig`, filtering `std/start.zig` reference-trace noise, and subtracting the fixed wrapper `header_lines` from error line numbers.
+- [x] **Completeness & interrupts**: Implemented `is_complete_request` using `std.zig.Tokenizer` + `std.zig.Ast` in-process (handling `token_is_prev` for incomplete statements like `const x =` and `if (true)`), and implemented live `interrupt_request` child termination (`~2.9 ms` stop latency on an infinite loop).
+
+> ✅ **Done when:** hello world, a compile error with the right line number, and an interrupted infinite loop all behave properly. *(Verified across 17 Zig tests + all 9 test cells, wrapped cells, panic recovery, and live interrupt in `zigkernel/tests/test_phase2_execution.py`; stateless edit-to-result baseline is ~540–710 ms before Phase 3's incremental hot-reload daemon.)*
+
+---
+
+### ♻️ Phase 3: The Hot-Reload Core *(1–2 weeks)*
+
+- [ ] **Session workspace layout**: Spawn the compiler daemon once in a session folder holding four files:
+  - `build.zig` — builds `session.zig` as a dynamic library.
+  - `session.zig` — generated once and never changes.
+  - `prelude.zig` — holds all declarations accumulated so far.
+  - `cell.zig` — holds only the current cell (written atomically via temp file + rename).
+- [ ] **Generated root (`session.zig`)**:
+
+```zig
+// session.zig
+const rt = @import("kernel_rt");
+const cell = @import("cell.zig"); // rewritten for every run
+
+export fn zk_run(host: *const rt.Host) callconv(.c) c_int {
+    rt.host = host; // Host: extern struct of callbacks (write, display, slot)
+    cell.run() catch |err| {
+        rt.reportError(@errorName(err));
+        return 1;
+    };
+    return 0;
+}
+```
+
+- [ ] **Isolated worker process (`--worker`)**:
+  - Second executable (or the same binary invoked with `--worker`).
+  - Accepts *"load this path and run it"* commands over a length-prefixed pipe protocol.
+  - Loads a **copy** of the rebuilt library under a unique filename (because the incremental linker may patch the original in place) and **never calls `dlclose`**.
+- [ ] **Lifecycle & reliability**: Pre-warm the daemon with an empty cell at startup, restart the worker automatically if it dies, and flush buffered writers at the end of each cell.
+
+> ✅ **Done when:** the edit-to-output loop meets your Phase 0 budget, errors show correct lines, and killing the worker recovers cleanly.
+
+---
+
+### 🧠 Phase 4: Session State *(2–3 weeks — the hardest part)*
+
+- [ ] **Cell AST classification**: Classify each cell as declarations, statements, or mixed using your in-process `std.zig.Ast` parser.
+- [ ] **Source persistence for declarations**: Functions, types, and `const`s accumulate in `prelude.zig`; redefining a name replaces the old one.
+- [ ] **Value persistence in worker**: Store live values as named slots `(name, size, type hash)`:
+  - Start explicit with `rt.slot(i32, "count")`.
+  - Later automate it by rewriting `var x = ...` and subsequent uses of `x` into slot access.
+- [ ] **Stale slot invalidation**: Invalidate a slot with a clear error message when its type is redefined.
+- [ ] **Expression echoing**: Wrap a trailing expression without `;` in `rt.show(...)` so the notebook echoes results.
+- [ ] **Session magics**: Add `%reset` and `%vars`.
+
+> ✅ **Done when:** a struct from cell 1 and a variable from cell 2 both work in cell 3, and redefining the struct gives a clear *"stale variable"* message.
+
+---
+
+### ✨ Phase 5: Jupyter Polish *(1–2 weeks)*
+
+- [ ] **Rich MIME display**: `rt.display(mime, bytes)` emits Jupyter `display_data` (`text/html`, `image/png`, `application/json`, etc.).
+- [ ] **Completion & hover**: ZLS can't work with `0.17.0` because of the build-system split; check the current status of **`zig-analyzer`** (which lists `0.17.0` and `0.17.1` support), and fall back to your own symbol table.
+- [ ] **Additional magics & formatting**:
+  - `%%release` — build one cell optimized (check `zig build --help` for mode spellings).
+  - `%time` — per-stage timings (parse, compile, copy, load, run).
+  - `%flags` — configure compiler flags.
+  - Formatting command using `zig fmt`.
+- [ ] **Kernel metadata & stdin**: Set `language_info` (`.zig`, `text/x-zig`) and optionally add `stdin_request` support.
+
+> ✅ **Done when:** a realistic notebook (compute something, show an HTML table or image) runs entirely in your kernel.
+
+---
+
+### 🧱 Phase 6: Truly from Scratch, Without `libzmq` *(Optional, 3–6 weeks)*
+
+- [ ] **Pure-Zig ZMTP**: Implement the ZeroMQ Message Transport Protocol (ZMTP) in pure Zig for `ROUTER`, `PUB`/`XPUB` (with subscriptions), and `REP`. Jupyter only requires the `NULL` security mechanism (greeting, `READY` handshake, framed messages — read the ZMTP spec first).
+- [ ] **Static cross-compilable binary**: Eliminate the C dependency so Zig cross-compiles a single static binary easily.
+- [ ] **Client verification**: Test against real clients (`jupyter_client` through `uv`).
+
+> ⚠️ *This is a big side quest — do it only after Phases 1–5 are solid.*
+
+---
+
+### 🚢 Phase 7: Ship and Maintain *(Ongoing)*
+
+- [ ] **CI test suite**: Run conformance tests (`jupyter_kernel_test`), golden tests for error-line mapping, crash/restart recovery tests, and performance benchmarks in CI.
+- [ ] **Version pinning**: Pin Zig with a `.zig-version` file and have the kernel refuse unknown versions with a clear message. Keep all compiler-facing code (flags, output parsing) isolated in one module since that breaks most often across Zig releases.
+- [ ] **Distribution**: Release per-OS binaries and document `"needs Zig 0.17.x"`.
+
+---
+
+### 🌟 Stretch Goals
+
+- 🔌 **Compiler abstraction**: Hide the compiler behind an interface so you can swap in incremental-without-`--watch` or native hot-swapping when Zig ships them.
+- 🕸️ **WebAssembly sandbox mode**: Zig's self-hosted WebAssembly backend now passes all behavior tests compared with LLVM (though it isn't the Debug default yet), offering strong isolation and trivial state snapshots at the cost of slower runtime execution.
+- 🪲 **Subshells & debugger**: Add Jupyter kernel subshells and debugging adapter support.
+
+---
+
+## ⚡ Speed Rules
+
+1. 🛠️ Use **Debug** mode for normal cells.
+2. 🔥 Run **one compiler daemon per kernel**, and never respawn it.
+3. ✂️ Change **only `cell.zig`** (plus `prelude.zig` for declaration cells), so the incremental compiler has minimal work to redo — verify this in Phase 0.
+4. 💨 Put the session folder and cache on **tmpfs** (`/dev/shm` on Linux).
+5. 🌡️ **Pre-warm once at startup** (`std` can't be cached across projects, so measure first — the steady-state cost may already be small).
+6. 📊 **Time every stage** (`parse`, `compile`, `copy`, `load`, `run`) and fix the real bottleneck.
+7. 🚫 **Don't tune message formats** — Jupyter's JSON is not your bottleneck.
+
+---
+
+## ⚠️ Sharp Edges
+
+- 🧱 **No stable ABI**: Use `extern struct` for anything the host touches, and keep layout hashes.
+- 💥 **Crashes lose values**: A panic or segfault kills the worker. Declarations replay from source, but live variable values don't.
+- 🛑 **Interrupt means kill & restart worker**: A tight native loop can't be stopped politely.
+- 🔓 **No sandbox**: Cells are native code running with your user permissions.
+- 🪟 **Windows & WSL2**: Loaded DLLs are locked on Windows, so use unique filenames. In WSL2, keep the project on the Linux filesystem, **not** `/mnt/c`.
+- 🔄 **Version churn**: `std` changed significantly from `0.15` → `0.16` → `0.17`, so pin your Zig version.
+
+---
+
+## 📁 Target Layout and Commands
+
+```text
+zigkernel/
+  build.zig  build.zig.zon  .zig-version
+  src/
+    main.zig
+    protocol.zig
+    zmq.zig
+    session.zig
+    compiler.zig
+    worker.zig
+    kernel_rt.zig
+  tests/        (Python dev tools via uv)
+```
+
+```bash
+zig init                         # then adapt build.zig
+zig fetch --save git+https://codeberg.org/ziglang/translate-c#zig-0.17.x
+zig build && ./zig-out/bin/zigkernel --install
+cd tests && uv init && uv add --dev jupyterlab jupyter-kernel-test pytest
+uv run jupyter lab
+```
+
+`--install` should write a `kernel.json` like this:
+
+```json
+{
+  "argv": ["/abs/path/zigkernel", "{connection_file}"],
+  "display_name": "Zig",
+  "language": "zig"
+}
+```
+
+---
+
+## 📌 Current Environment Notes
+
+- **OS**: Linux `x86_64` on **WSL2** (`x86_64 GNU/Linux`), running on the Linux filesystem (`/home/xagi/projects/Zig-lab`) — optimal fast path for `-fincremental --watch`.
+- **Zig**: `0.17.1` confirmed via `zig version`.

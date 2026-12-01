@@ -1,0 +1,13 @@
+.{
+    .name = .zigkernel,
+    .version = "0.1.0",
+    .fingerprint = 0xee21af16848ec646,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        ".zig-version",
+        "src",
+    },
+}

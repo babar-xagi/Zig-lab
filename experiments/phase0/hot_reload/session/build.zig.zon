@@ -1,0 +1,14 @@
+.{
+    .name = .hot_session,
+    .version = "0.0.0",
+    .fingerprint = 0xcd1de0757c56b77b,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "session.zig",
+        "prelude.zig",
+        "cell.zig",
+    },
+}
