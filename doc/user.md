@@ -3,7 +3,8 @@
 > **Current Project Status**
 > - **Phase 0 (Complete & Optimized):** Zig `0.17.1` benchmarks, `std` primitives, and sparse-copy `.so` hot-reload prototype (`26.5–37.4 ms` post-edit end-to-end).
 > - **Phase 1 (Complete):** Pure-Zig ZMTP 3.1/3.0 transport (zero `libzmq` C dependency), Jupyter Messaging Protocol `v5.5`, HMAC-SHA256 signing, `--install` CLI, and `busy`/`idle`/`interrupt`/`shutdown` handling.
-> - **Phase 2 (`zigkernel/` v0.2.0 — Complete & Verified):** Real stateless Zig `0.17.1` compilation and execution (`wrapper.zig` + `executor.zig`) with AST wrapping, `is_complete_request` via `std.zig.Ast`, live concurrent `stdout`/`stderr` streaming, exact compile/runtime error line remapping, panic survival, and immediate child termination on `interrupt_request` (`~2.9 ms` stop latency).
+> - **Phase 2 (Complete):** AST cell wrapping (`wrapper.zig`), `is_complete_request` via `std.zig.Ast`, live concurrent `stdout`/`stderr` streaming, exact error line remapping, and stateless fallback (`--no-hotreload`).
+> - **Phase 3 (`zigkernel/` v0.3.0 — Complete & Verified):** Hot-Reload Core (`compiler.zig` + `worker.zig` + `kernel_rt.zig`) — long-lived BSP incremental compiler daemon (`zig build -fincremental --listen=- --debounce 1`), background pre-warming, sparse-copied `.so` generations, isolated persistent `--worker` process (`dlopen`, no `dlclose`), `rt.print`/`rt.display`/`rt.slotInit`, **~46–48 ms** edit-to-result latency, **~20 ms** compile-error feedback, and automatic worker respawn after panics, interrupts, or external `SIGKILL`.
 > - **Legacy Python Prototype (`v0.7.0`):** Still available under `src/zig_jupyter_kernel/` (targets bundled `ziglang==0.16.0` as `"ZigLab (Zig 0.16)"`).
 
 ---
@@ -23,7 +24,7 @@ All commands below assume you start in the repository root (`/home/xagi/projects
 
 ---
 
-## 2. Build, Install & Test `zigkernel` (Phase 2 — Native Zig Kernel)
+## 2. Build, Install & Test `zigkernel` (Phase 3 — Native Hot-Reload Zig Kernel)
 
 ### Step 1: Build the Native Binary
 
@@ -32,7 +33,7 @@ cd zigkernel
 zig build --summary all
 ```
 
-Produces `zigkernel/zig-out/bin/zigkernel` (v0.2.0, zero external C libraries required).
+Produces `zigkernel/zig-out/bin/zigkernel` (v0.3.0, zero external C library installs required).
 
 Check CLI version & help:
 ```bash
@@ -40,7 +41,7 @@ Check CLI version & help:
 ./zig-out/bin/zigkernel --help
 ```
 
-*(Optionally pass `--zig /path/to/zig` or set `ZIG=/path/to/zig` to override Zig compiler discovery; by default `zigkernel` checks `--zig`, `$ZIG`, `PATH`, and `$HOME/.local/bin/zig`.)*
+*(Optional flags: `--zig /path/to/zig` or `ZIG=/path/to/zig` to override Zig compiler discovery; `--no-hotreload` to use Phase 2 stateless `zig build-exe` fallback.)*
 
 ### Step 2: Run the Zig Unit & Multi-Socket Integration Tests
 
@@ -49,7 +50,7 @@ cd zigkernel
 zig build test --summary all
 ```
 
-Runs `17/17` tests (ZMTP 3.1/3.0 framing, `REP`/`PUB`/`ROUTER`, HMAC-SHA256, UUIDv4, ISO-8601, `--install`, AST cell wrapping, `std.zig.Ast` completeness classification, compile diagnostic line remapping, and a live 5-socket Phase 2 kernel test covering wrapped execution, wrapped error line mapping, live infinite-loop interrupt, and clean shutdown) under `std.testing.allocator` leak checking.
+Runs `20/20` tests (ZMTP 3.1/3.0 framing, `REP`/`PUB`/`ROUTER`, HMAC-SHA256, UUIDv4, ISO-8601, `--install`, `kernel_rt` runtime & slots, `SlotStore` & fence scanner, AST cell wrapping & completeness, compile diagnostic line remapping, and a live 5-socket Phase 3 hot-reload integration test covering persistent worker slots, wrapped line-2 error remapping, panic worker auto-restart, and live infinite-loop interrupt) under `std.testing.allocator` leak checking.
 
 ### Step 3: Run the Independent Python Verification Suites (Zero External Deps)
 
@@ -58,10 +59,12 @@ From the repository root, test the compiled `zigkernel` binary using Python's st
 ```bash
 python3 -W error zigkernel/tests/test_phase1_protocol.py
 python3 -W error zigkernel/tests/test_phase2_execution.py
+python3 -W error zigkernel/tests/test_phase3_hotreload.py
 ```
 
 - `test_phase1_protocol.py` verifies CLI `--version` & `--install`, heartbeat echo, `kernel_info_request` (protocol `5.5`, `.zig`), real `execute_request` streaming + `busy`/`execute_input`/`stream`/`idle`, `silent=true`, >255-byte ZMTP `LONG` frames, tampered HMAC rejection, `is_complete_request`, `interrupt_request`, and clean `shutdown_request` process exit (`rc == 0`).
-- `test_phase2_execution.py` runs all 9 Phase 2 test cells verbatim (stderr, Zig 0.16/0.17 `std.Io.File.stdout().writer`, structs/enums/error unions, line-4 compile error mapping, returned `ZigError`, `Panic` + kernel survival, live infinite-loop `KeyboardInterrupt` + kernel survival, `200_000` → `300_000` prime benchmark, and `comptime fib`), plus wrapped body-only cells, wrapped line-2 error remapping, and declaration-only cells.
+- `test_phase2_execution.py` runs all 9 test cells verbatim (stderr, Zig 0.16/0.17 `std.Io.File.stdout().writer`, structs/enums/error unions, line-4 compile error mapping, returned `ZigError`, `Panic` + worker restart, live infinite-loop `KeyboardInterrupt` + worker restart, `200_000` → `300_000` prime benchmark, and `comptime fib`), plus wrapped line-2 error remapping and declaration-only cells.
+- `test_phase3_hotreload.py` verifies fast non-blocking startup during background daemon warmup, sub-300 ms edit-to-result speed budget (`~46–48 ms` observed), identical-cell cached fast path (`~24 ms`), buffered `rt.print` flush without newline, `rt.display("text/html", ...)`, persistent worker `rt.slotInit` values + `SlotTypeMismatch`, transparent worker auto-respawn after external `SIGKILL`, compile-error recovery keeping the same worker alive, and `--no-hotreload` fallback.
 
 ### Step 4: Register `"Zig"` Kernel & Run in JupyterLab
 
@@ -78,7 +81,7 @@ Then launch JupyterLab:
 ```bash
 uv run --with jupyterlab jupyter lab
 ```
-Select the **"Zig"** kernel (not the legacy `"ZigLab (Zig 0.16)"` kernel) — Phase 2 compiles and runs standalone `pub fn main` cells as well as wrapped body-only Zig snippets using Zig `0.17.1`, streams `stdout`/`stderr` live, maps error line numbers cleanly, survives panics, and stops infinite loops when you click Interrupt (■). *(Note: cross-cell variable/declaration persistence arrives in Phases 3–4.)*
+Select the **"Zig"** kernel (not the legacy `"ZigLab (Zig 0.16)"` kernel) — Phase 3 compiles incrementally via the long-lived BSP daemon and runs each cell inside an isolated persistent worker (`~46–48 ms` post-edit). Wrapped cells automatically have `std` and `rt` (`rt.print`, `rt.display`, `rt.slotInit`) in scope, while standalone `pub fn main` cells (including `pub fn main(init: std.process.Init) !void`) run verbatim. *(Automatic AST-based cross-cell declaration & `var` persistence arrives in Phase 4.)*
 
 Run the `jupyter_kernel_test` conformance suite (once `jupyter-kernel-test` is available via `uv`):
 ```bash

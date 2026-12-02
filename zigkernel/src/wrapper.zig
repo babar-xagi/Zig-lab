@@ -48,6 +48,7 @@ pub const RemappedDiagnostics = struct {
 const LexicalScan = struct {
     has_pub_main: bool = false,
     has_std_decl: bool = false,
+    has_rt_decl: bool = false,
     has_tokens: bool = false,
     has_invalid_token: bool = false,
     unbalanced_close: bool = false,
@@ -86,6 +87,8 @@ fn scanTokens(source_z: [:0]const u8) LexicalScan {
             const ident = source_z[t.loc.start..t.loc.end];
             if (std.mem.eql(u8, ident, "std")) {
                 scan.has_std_decl = true;
+            } else if (std.mem.eql(u8, ident, "rt")) {
+                scan.has_rt_decl = true;
             }
         }
 
@@ -125,6 +128,10 @@ fn scanTokens(source_z: [:0]const u8) LexicalScan {
 /// - Body-only statement cells get a fixed 2-line header (`const std = @import("std");` +
 ///   `pub fn main() !void {`), keeping `header_lines = 2` for exact error line mapping.
 pub fn wrapCell(gpa: std.mem.Allocator, code: []const u8) !WrappedCell {
+    return wrapCellForMode(gpa, code, false);
+}
+
+pub fn wrapCellForMode(gpa: std.mem.Allocator, code: []const u8, include_rt: bool) !WrappedCell {
     const code_z = try gpa.dupeSentinel(u8, code, 0);
     defer gpa.free(code_z);
 
@@ -161,11 +168,24 @@ pub fn wrapCell(gpa: std.mem.Allocator, code: []const u8) !WrappedCell {
     }
 
     // Body-only cell: fixed 2-line header so compiler error line numbers subtract exactly 2.
-    const line1 = if (scan.has_std_decl)
+    const line1: []const u8 = if (include_rt) blk: {
+        if (!scan.has_std_decl and !scan.has_rt_decl)
+            break :blk "const std = @import(\"std\"); const rt = @import(\"kernel_rt\");\n";
+        if (!scan.has_std_decl)
+            break :blk "const std = @import(\"std\");\n";
+        if (!scan.has_rt_decl)
+            break :blk "const rt = @import(\"kernel_rt\");\n";
+        break :blk "// zigkernel wrapper\n";
+    } else if (scan.has_std_decl)
         "// zigkernel wrapper\n"
     else
         "const std = @import(\"std\");\n";
-    const line2 = "pub fn main() !void {\n";
+
+    const uses_init = std.mem.indexOf(u8, code, "init.") != null;
+    const line2 = if (uses_init)
+        "pub fn main(init: std.process.Init) !void {\n"
+    else
+        "pub fn main() !void {\n";
     const trailer = if (code.len > 0 and code[code.len - 1] == '\n') "}\n" else "\n}\n";
 
     const src = try std.fmt.allocPrint(gpa, "{s}{s}{s}{s}", .{ line1, line2, code, trailer });
@@ -330,8 +350,9 @@ pub fn remapCompileDiagnostics(
     while (it.next()) |raw_line| {
         const trimmed_cr = std.mem.trimEnd(u8, raw_line, "\r");
         if (skipping_start_ref_trace) {
-            // Skip compiler boilerplate pointing at std/start.zig after `referenced by:`
+            // Skip compiler boilerplate pointing at std/start.zig or generated session.zig after `referenced by:`
             if (std.mem.indexOf(u8, trimmed_cr, "start.zig") != null or
+                std.mem.indexOf(u8, trimmed_cr, "session.zig") != null or
                 std.mem.indexOf(u8, trimmed_cr, "reference(s) hidden") != null or
                 trimmed_cr.len == 0)
             {

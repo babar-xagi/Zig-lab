@@ -1,33 +1,40 @@
-//! `zigkernel` — Native Zig Jupyter Kernel (Phase 2: Stateless Zig Execution).
+//! `zigkernel` — Native Zig Hot-Reload Jupyter Kernel (Phase 3).
 //!
 //! Usage:
 //!   zigkernel <connection_file>
 //!   zigkernel -f <connection_file>
 //!   zigkernel --zig <zig_path> <connection_file>
+//!   zigkernel --no-hotreload <connection_file>
+//!   zigkernel --worker <port> <token>
 //!   zigkernel --install [--dir <kernels_dir>]
 //!   zigkernel --version
 //!   zigkernel --help
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 pub const zmq = @import("zmq.zig");
 pub const protocol = @import("protocol.zig");
+pub const kernel_rt = @import("kernel_rt.zig");
 pub const wrapper = @import("wrapper.zig");
+pub const compiler = @import("compiler.zig");
+pub const worker = @import("worker.zig");
 pub const executor = @import("executor.zig");
 pub const kernel = @import("kernel.zig");
 pub const install = @import("install.zig");
 
-pub const version_string = "0.2.0";
+pub const version_string = "0.3.0";
 
 fn printUsage(w: *Io.Writer) !void {
     try w.writeAll(
-        \\zigkernel — Native Zig Jupyter Kernel (Phase 2)
+        \\zigkernel — Native Zig Hot-Reload Jupyter Kernel (Phase 3)
         \\
         \\Usage:
         \\  zigkernel <connection_file>              Start kernel using Jupyter connection JSON
         \\  zigkernel -f <connection_file>           Start kernel (ipykernel-compatible flag)
         \\  zigkernel --zig <path> <connection_file> Start kernel using an explicit zig binary
+        \\  zigkernel --no-hotreload <conn_file>     Disable incremental hot-reload (Phase 2 fallback)
         \\  zigkernel --install [--dir <path>]       Write Jupyter kernelspec (zig/kernel.json)
         \\  zigkernel --version                      Show kernel and protocol version
         \\  zigkernel --help                         Show this help message
@@ -41,6 +48,15 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const arena = init.arena.allocator();
 
+    const args = try init.minimal.args.toSlice(arena);
+
+    // Fast path: isolated worker subprocess mode (`zigkernel --worker <port> <token>`).
+    if (args.len >= 4 and std.mem.eql(u8, args[1], "--worker")) {
+        const port = std.fmt.parseInt(u16, args[2], 10) catch std.process.exit(2);
+        try worker.runWorkerMain(init, port, args[3]);
+        return;
+    }
+
     var stdout_buf: [2048]u8 = undefined;
     var stdout_w = Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_w.interface;
@@ -49,7 +65,6 @@ pub fn main(init: std.process.Init) !void {
     var stderr_w = Io.File.stderr().writerStreaming(io, &stderr_buf);
     const stderr = &stderr_w.interface;
 
-    const args = try init.minimal.args.toSlice(arena);
     if (args.len <= 1) {
         try printUsage(stderr);
         std.process.exit(2);
@@ -58,6 +73,7 @@ pub fn main(init: std.process.Init) !void {
     var do_install = false;
     var custom_install_dir: ?[]const u8 = null;
     var zig_override: ?[]const u8 = null;
+    var hot_reload = (builtin.os.tag == .linux);
     var conn_file_path: ?[]const u8 = null;
 
     var i: usize = 1;
@@ -75,6 +91,8 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, arg, "--install")) {
             do_install = true;
+        } else if (std.mem.eql(u8, arg, "--no-hotreload")) {
+            hot_reload = false;
         } else if (std.mem.eql(u8, arg, "--dir")) {
             i += 1;
             if (i >= args.len) {
@@ -148,6 +166,7 @@ pub fn main(init: std.process.Init) !void {
         .{
             .environ_map = init.environ_map,
             .zig_exe_override = zig_override,
+            .hot_reload = hot_reload,
         },
     ) catch |err| {
         try stderr.print("error: failed to start kernel: {s}\n", .{@errorName(err)});
@@ -162,7 +181,10 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = zmq;
     _ = protocol;
+    _ = kernel_rt;
     _ = wrapper;
+    _ = compiler;
+    _ = worker;
     _ = executor;
     _ = kernel;
     _ = install;

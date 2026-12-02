@@ -1,12 +1,13 @@
-//! Phase 2 Native Zig Jupyter Kernel runtime.
+//! Phase 3 Native Zig Hot-Reload Jupyter Kernel runtime.
 //!
 //! Supervises the 5 Jupyter ZMTP sockets (`shell`, `control`, `stdin`, `iopub`, `hb`),
-//! authenticates wire frames with HMAC-SHA256, wraps and compiles Zig cells in Debug
-//! mode, streams child `stdout`/`stderr` live over `iopub`, maps compile/runtime error
-//! line numbers, checks completeness via `std.zig.Ast`, and kills running child processes
-//! immediately upon `interrupt_request`.
+//! authenticates wire frames with HMAC-SHA256, drives the incremental BSP compiler daemon
+//! and isolated hot-reload worker (`executor.zig`), streams `stdout`/`stderr`/`display_data`
+//! live over `iopub`, maps compile/runtime error line numbers, checks completeness via
+//! `std.zig.Ast`, and terminates active work immediately upon `interrupt_request`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const zmq = @import("zmq.zig");
 const protocol = @import("protocol.zig");
@@ -24,6 +25,8 @@ pub const BoundPorts = struct {
 pub const KernelOptions = struct {
     environ_map: *const std.process.Environ.Map,
     zig_exe_override: ?[]const u8 = null,
+    worker_exe_override: ?[]const u8 = null,
+    hot_reload: bool = (builtin.os.tag == .linux),
 };
 
 pub const Kernel = struct {
@@ -56,7 +59,11 @@ pub const Kernel = struct {
         const key_copy = try gpa.dupe(u8, cfg.key);
         errdefer gpa.free(key_copy);
 
-        var exec = try executor.Executor.init(gpa, io, opts.environ_map, opts.zig_exe_override);
+        var exec = try executor.Executor.init(gpa, io, opts.environ_map, .{
+            .zig_override = opts.zig_exe_override,
+            .worker_exe_override = opts.worker_exe_override,
+            .hot_reload = opts.hot_reload,
+        });
         errdefer exec.deinit();
 
         const iopub = try zmq.PubSocket.bind(gpa, io, cfg.ip, cfg.iopub_port);
@@ -207,6 +214,17 @@ pub const Kernel = struct {
         try self.publishIopub("stream", parent_header_json, content_json);
     }
 
+    fn publishDisplayData(
+        self: *Kernel,
+        parent_header_json: []const u8,
+        mime: []const u8,
+        data: []const u8,
+    ) !void {
+        const content_json = try protocol.buildDisplayDataJson(self.gpa, mime, data);
+        defer self.gpa.free(content_json);
+        try self.publishIopub("display_data", parent_header_json, content_json);
+    }
+
     fn sendRouterReply(
         self: *Kernel,
         socket: *zmq.RouterSocket,
@@ -315,6 +333,11 @@ pub const Kernel = struct {
         ctx.kernel.publishStream(ctx.parent_header_json, stream_name, bytes) catch {};
     }
 
+    fn onDisplayData(ctx_ptr: *anyopaque, mime: []const u8, data: []const u8) void {
+        const ctx: *IopubStreamCtx = @ptrCast(@alignCast(ctx_ptr));
+        ctx.kernel.publishDisplayData(ctx.parent_header_json, mime, data) catch {};
+    }
+
     fn handleExecute(self: *Kernel, socket: *zmq.RouterSocket, view: protocol.WireMessageView) !void {
         var parsed = try std.json.parseFromSlice(protocol.ExecuteRequest, self.gpa, view.content_json, .{
             .ignore_unknown_fields = true,
@@ -346,8 +369,12 @@ pub const Kernel = struct {
             .ctx = &stream_ctx,
             .on_chunk = onStreamChunk,
         };
+        const display_sink: ?executor.DisplaySink = if (req.silent) null else .{
+            .ctx = &stream_ctx,
+            .on_display = onDisplayData,
+        };
 
-        var outcome = try self.exec.executeCell(req.code, sink);
+        var outcome = try self.exec.executeCell(req.code, sink, display_sink);
         defer outcome.deinit(self.gpa);
 
         switch (outcome) {
@@ -478,14 +505,14 @@ fn drainIopubUntilIdle(
     }
 }
 
-test "end-to-end Phase 2 kernel: run Zig cells, line mapping, interrupt infinite loop, shutdown" {
+test "end-to-end Phase 3 kernel: hot-reload, slots, line mapping, panic & interrupt worker restart" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
     var env_map = try std.testing.environ.createMap(gpa);
     defer env_map.deinit();
 
-    const secret = "phase2-test-hmac-key";
+    const secret = "phase3-test-hmac-key";
     const kernel = try Kernel.start(
         gpa,
         io,
@@ -521,10 +548,10 @@ test "end-to-end Phase 2 kernel: run Zig cells, line mapping, interrupt infinite
     }
     try std.testing.expectEqual(@as(usize, 1), kernel.iopub.activeSubscriptionCount());
 
-    const shell = try zmq.ClientSocket.connect(gpa, io, "127.0.0.1", ports.shell_port, .dealer, "shell-p2");
+    const shell = try zmq.ClientSocket.connect(gpa, io, "127.0.0.1", ports.shell_port, .dealer, "shell-p3");
     defer shell.deinit();
 
-    const control = try zmq.ClientSocket.connect(gpa, io, "127.0.0.1", ports.control_port, .dealer, "ctrl-p2");
+    const control = try zmq.ClientSocket.connect(gpa, io, "127.0.0.1", ports.control_port, .dealer, "ctrl-p3");
     defer control.deinit();
 
     // 2. Heartbeat
@@ -533,13 +560,18 @@ test "end-to-end Phase 2 kernel: run Zig cells, line mapping, interrupt infinite
     defer hb_rep.deinit(gpa);
     try std.testing.expectEqualStrings("hb-ping", hb_rep.frames[1]);
 
-    // 3. Execute wrapped body-only Zig snippet (no pub fn main)
+    // 3. Execute wrapped cell 1: initialize persistent worker slot + rt.print (stdout) + std.debug.print (stderr)
     {
         const body_req = try protocol.stringifyJson(gpa, protocol.ExecuteRequest{
-            .code = "std.debug.print(\"wrapped = {d}\\n\", .{2 + 3});",
+            .code =
+            \\const c = try rt.slotInit(i64, "hits", 10);
+            \\c.* += 2;
+            \\rt.print("slot={d}", .{c.*});
+            \\std.debug.print("wrapped = {d}\n", .{2 + 3});
+            ,
         });
         defer gpa.free(body_req);
-        try sendSignedClientRequest(gpa, io, shell, secret, "sess-2", "execute_request", body_req);
+        try sendSignedClientRequest(gpa, io, shell, secret, "sess-3", "execute_request", body_req);
 
         var rep_raw = try shell.recvMultipart();
         defer rep_raw.deinit(gpa);
@@ -556,16 +588,47 @@ test "end-to-end Phase 2 kernel: run Zig cells, line mapping, interrupt infinite
         var jerr_buf: std.ArrayList(u8) = .empty;
         defer jerr_buf.deinit(gpa);
         try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf);
+        try std.testing.expectEqualStrings("slot=12", out_buf.items);
         try std.testing.expectEqualStrings("wrapped = 5\n", err_buf.items);
     }
 
-    // 4. Execute wrapped compile error on user line 2 -> verifies line mapping (`cell.zig:2:`)
+    // 4. Execute cell 2 (reloaded .so in SAME persistent worker): slot value persists across reloads!
+    {
+        const body_req = try protocol.stringifyJson(gpa, protocol.ExecuteRequest{
+            .code =
+            \\const c = try rt.slotInit(i64, "hits", 999);
+            \\c.* += 3;
+            \\rt.print("slot={d}\n", .{c.*});
+            ,
+        });
+        defer gpa.free(body_req);
+        try sendSignedClientRequest(gpa, io, shell, secret, "sess-3", "execute_request", body_req);
+
+        var rep_raw = try shell.recvMultipart();
+        defer rep_raw.deinit(gpa);
+        const rep = try verifyClientWireReply(gpa, &rep_raw, secret);
+        defer gpa.free(rep.msg_type);
+        defer gpa.free(rep.content);
+        try std.testing.expectEqualStrings("execute_reply", rep.msg_type);
+        try std.testing.expect(std.mem.indexOf(u8, rep.content, "\"status\":\"ok\"") != null);
+
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(gpa);
+        var err_buf: std.ArrayList(u8) = .empty;
+        defer err_buf.deinit(gpa);
+        var jerr_buf: std.ArrayList(u8) = .empty;
+        defer jerr_buf.deinit(gpa);
+        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf);
+        try std.testing.expectEqualStrings("slot=15\n", out_buf.items);
+    }
+
+    // 5. Execute wrapped compile error on user line 2 -> verifies exact `cell.zig:2:` line mapping
     {
         const bad_req = try protocol.stringifyJson(gpa, protocol.ExecuteRequest{
             .code = "// user line 1\nconst x: i32 = \"nope\";\n_ = x;\n",
         });
         defer gpa.free(bad_req);
-        try sendSignedClientRequest(gpa, io, shell, secret, "sess-2", "execute_request", bad_req);
+        try sendSignedClientRequest(gpa, io, shell, secret, "sess-3", "execute_request", bad_req);
 
         var rep_raw = try shell.recvMultipart();
         defer rep_raw.deinit(gpa);
@@ -587,7 +650,57 @@ test "end-to-end Phase 2 kernel: run Zig cells, line mapping, interrupt infinite
         try std.testing.expect(std.mem.indexOf(u8, jerr_buf.items, "cell.zig:2:") != null);
     }
 
-    // 5. Execute infinite loop and kill via interrupt_request on control socket
+    // 6. Runtime panic kills worker -> supervisor auto-restarts fresh worker and next cell succeeds!
+    {
+        const panic_req = try protocol.stringifyJson(gpa, protocol.ExecuteRequest{
+            .code =
+            \\const data = [_]u8{ 1, 2, 3 };
+            \\var idx: usize = 5;
+            \\_ = &idx;
+            \\std.debug.print("{d}\n", .{data[idx]});
+            ,
+        });
+        defer gpa.free(panic_req);
+        try sendSignedClientRequest(gpa, io, shell, secret, "sess-3", "execute_request", panic_req);
+
+        var rep_raw = try shell.recvMultipart();
+        defer rep_raw.deinit(gpa);
+        const rep = try verifyClientWireReply(gpa, &rep_raw, secret);
+        defer gpa.free(rep.msg_type);
+        defer gpa.free(rep.content);
+        try std.testing.expectEqualStrings("execute_reply", rep.msg_type);
+        try std.testing.expect(std.mem.indexOf(u8, rep.content, "\"ename\":\"Panic\"") != null);
+
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(gpa);
+        var err_buf: std.ArrayList(u8) = .empty;
+        defer err_buf.deinit(gpa);
+        var jerr_buf: std.ArrayList(u8) = .empty;
+        defer jerr_buf.deinit(gpa);
+        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf);
+        try std.testing.expect(kernel.exec.workerRestarts() >= 1);
+
+        // Next cell runs cleanly in the restarted worker!
+        const ok_req = try protocol.stringifyJson(gpa, protocol.ExecuteRequest{
+            .code = "rt.print(\"after-panic-ok\\n\", .{});",
+        });
+        defer gpa.free(ok_req);
+        try sendSignedClientRequest(gpa, io, shell, secret, "sess-3", "execute_request", ok_req);
+        var rep2_raw = try shell.recvMultipart();
+        defer rep2_raw.deinit(gpa);
+        const rep2 = try verifyClientWireReply(gpa, &rep2_raw, secret);
+        defer gpa.free(rep2.msg_type);
+        defer gpa.free(rep2.content);
+        try std.testing.expect(std.mem.indexOf(u8, rep2.content, "\"status\":\"ok\"") != null);
+
+        out_buf.clearRetainingCapacity();
+        err_buf.clearRetainingCapacity();
+        jerr_buf.clearRetainingCapacity();
+        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf);
+        try std.testing.expectEqualStrings("after-panic-ok\n", out_buf.items);
+    }
+
+    // 7. Execute infinite loop and kill via interrupt_request on control socket
     {
         const loop_code =
             \\const std = @import("std");
@@ -602,9 +715,9 @@ test "end-to-end Phase 2 kernel: run Zig cells, line mapping, interrupt infinite
         ;
         const loop_req = try protocol.stringifyJson(gpa, protocol.ExecuteRequest{ .code = loop_code });
         defer gpa.free(loop_req);
-        try sendSignedClientRequest(gpa, io, shell, secret, "sess-2", "execute_request", loop_req);
+        try sendSignedClientRequest(gpa, io, shell, secret, "sess-3", "execute_request", loop_req);
 
-        // Wait until live stderr stream confirms the child binary is actively running!
+        // Wait until live stderr stream confirms the worker is actively running!
         while (true) {
             var ev_raw = try iopub.recvMultipart();
             defer ev_raw.deinit(gpa);
@@ -616,8 +729,8 @@ test "end-to-end Phase 2 kernel: run Zig cells, line mapping, interrupt infinite
             }
         }
 
-        // Send interrupt_request on control channel -> kills infinite loop immediately
-        try sendSignedClientRequest(gpa, io, control, secret, "sess-2", "interrupt_request", "{}");
+        // Send interrupt_request on control channel -> kills worker immediately & auto-respawns
+        try sendSignedClientRequest(gpa, io, control, secret, "sess-3", "interrupt_request", "{}");
         var intr_raw = try control.recvMultipart();
         defer intr_raw.deinit(gpa);
         const intr = try verifyClientWireReply(gpa, &intr_raw, secret);
@@ -635,8 +748,8 @@ test "end-to-end Phase 2 kernel: run Zig cells, line mapping, interrupt infinite
         try std.testing.expect(std.mem.indexOf(u8, rep.content, "\"ename\":\"KeyboardInterrupt\"") != null);
     }
 
-    // 6. Clean shutdown_request on control channel
-    try sendSignedClientRequest(gpa, io, control, secret, "sess-2", "shutdown_request", "{\"restart\":false}");
+    // 8. Clean shutdown_request on control channel
+    try sendSignedClientRequest(gpa, io, control, secret, "sess-3", "shutdown_request", "{\"restart\":false}");
     var sd_raw = try control.recvMultipart();
     defer sd_raw.deinit(gpa);
     const sd = try verifyClientWireReply(gpa, &sd_raw, secret);

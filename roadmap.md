@@ -130,14 +130,15 @@ pub fn main(init: std.process.Init) !void {
 
 ---
 
-### ♻️ Phase 3: The Hot-Reload Core *(1–2 weeks)*
+### ♻️ Phase 3: The Hot-Reload Core *(1–2 weeks — Completed)*
 
-- [ ] **Session workspace layout**: Spawn the compiler daemon once in a session folder holding four files:
-  - `build.zig` — builds `session.zig` as a dynamic library.
-  - `session.zig` — generated once and never changes.
-  - `prelude.zig` — holds all declarations accumulated so far.
-  - `cell.zig` — holds only the current cell (written atomically via temp file + rename).
-- [ ] **Generated root (`session.zig`)**:
+- [x] **Session workspace layout**: `zigkernel/src/compiler.zig` spawns one long-lived BSP compiler daemon (`zig build -fincremental --listen=- --debounce 1`) per kernel in a tmpfs session folder (`/dev/shm/zigkernel-<id>/`, fallback `/tmp`) holding:
+  - `build.zig` — builds `session.zig` as a dynamic library (`libsession.so`, `.link_libc = true`) with named `kernel_rt` import.
+  - `kernel_rt.zig` — embedded via `@embedFile("kernel_rt.zig")` (single ABI source of truth).
+  - `session.zig` — generated once and never changes; invokes `cell.main` (0-arg, `std.process.Init.Minimal`, or full `std.process.Init`), `cell.run`, or declaration-only cells.
+  - `prelude.zig` — holds declarations accumulated so far (stub ready for Phase 4).
+  - `cell.zig` — holds only the current cell (written atomically via `createFileAtomic` + rename).
+- [x] **Generated root (`session.zig`)**:
 
 ```zig
 // session.zig
@@ -145,22 +146,20 @@ const rt = @import("kernel_rt");
 const cell = @import("cell.zig"); // rewritten for every run
 
 export fn zk_run(host: *const rt.Host) callconv(.c) c_int {
-    rt.host = host; // Host: extern struct of callbacks (write, display, slot)
-    cell.run() catch |err| {
-        rt.reportError(@errorName(err));
-        return 1;
-    };
-    return 0;
+    rt.beginCell(host); // Host: extern struct of callbacks (write, display, error, slot, argv/envp)
+    defer rt.endCell(); // always flushes buffered writers
+    // invokes cell.main (0-arg / Init.Minimal / Init) or cell.run
+    ...
 }
 ```
 
-- [ ] **Isolated worker process (`--worker`)**:
-  - Second executable (or the same binary invoked with `--worker`).
-  - Accepts *"load this path and run it"* commands over a length-prefixed pipe protocol.
-  - Loads a **copy** of the rebuilt library under a unique filename (because the incremental linker may patch the original in place) and **never calls `dlclose`**.
-- [ ] **Lifecycle & reliability**: Pre-warm the daemon with an empty cell at startup, restart the worker automatically if it dies, and flush buffered writers at the end of each cell.
+- [x] **Isolated worker process (`--worker`)**:
+  - Same `zigkernel` binary invoked as `zigkernel --worker <port> <token>` in `zigkernel/src/worker.zig`.
+  - Uses an authenticated loopback TCP control channel (`RUN`, `STREAM`, `DISPLAY`, `DONE`, `SHUTDOWN`) while reserving `fd 1`/`fd 2` strictly for user cell `stdout`/`stderr` with 28-byte per-cell fence synchronization.
+  - Loads a sparse-copied (`SEEK_DATA`/`SEEK_HOLE` + `copy_file_range`) unique generation `.so` (`loaded/session_gen_<N>.so`) read directly from BSP `(local_cache)` via `DlDynLib` (`dlopen`) and **never calls `dlclose`**.
+- [x] **Lifecycle & reliability**: Pre-warms the daemon asynchronously in the background at startup (`kernel_info_reply` ready in ~138 ms), flushes buffered `rt` and C stdio writers at cell end, preserves the warm compiler daemon on cell interrupts, and automatically respawns the worker after panics, interrupts, or external `SIGKILL` (`--no-hotreload` retains Phase 2 stateless fallback).
 
-> ✅ **Done when:** the edit-to-output loop meets your Phase 0 budget, errors show correct lines, and killing the worker recovers cleanly.
+> ✅ **Done when:** the edit-to-output loop meets your Phase 0 budget, errors show correct lines, and killing the worker recovers cleanly. *(Verified across `20/20` Zig tests, `2/2` Phase 1 protocol tests, all 9 verbatim test cells in `test_phase2_execution.py`, and `2/2` Phase 3 tests in `zigkernel/tests/test_phase3_hotreload.py`: live edits in **46.0–48.3 ms**, compile errors in **20.3–20.9 ms**, cached re-runs in **24.3 ms**, and transparent first-try worker respawn in **58.8 ms**.)*
 
 ---
 

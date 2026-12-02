@@ -1,25 +1,27 @@
-//! Phase 2 stateless Zig cell compiler and streaming executor.
+//! Phase 3 Hot-Reload Cell Executor (with Phase 2 stateless fallback).
 //!
-//! Compiles each wrapped cell with `zig build-exe` (Debug mode, sharing a persistent
-//! session `.zig-cache` on `/dev/shm` or `/tmp`), streams child `stdout` and `stderr`
-//! concurrently in real time, remaps compile and runtime `cell.zig` line numbers, and
-//! supports race-free immediate child termination on `interrupt_request`.
+//! Default fast path (`hot_reload = true` on Linux):
+//!   1. Wraps each cell in-process (`wrapper.zig`) with fixed line offsets.
+//!   2. Rebuilds `libsession.so` via the long-lived BSP compiler daemon (`compiler.zig`)
+//!      running `zig build -fincremental --listen=- --debounce 1` in a tmpfs session folder.
+//!   3. Sparse-copies `(local_cache)` `.so` to a unique generation path (`session_gen_<N>.so`).
+//!   4. Loads (`dlopen`, never `dlclose`) and executes inside the isolated persistent worker
+//!      process (`worker.zig`), streaming `stdout`, `stderr`, and `display_data` live and
+//!      automatically restarting the worker after any panic, segfault, or `interrupt_request`.
+//!
+//! Fallback path (`--no-hotreload`):
+//!   Stateless `zig build-exe` compilation & execution (Phase 2).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const protocol = @import("protocol.zig");
 const wrapper = @import("wrapper.zig");
+const compiler = @import("compiler.zig");
+const worker = @import("worker.zig");
 
-pub const StreamSink = struct {
-    ctx: *anyopaque,
-    on_chunk: *const fn (ctx: *anyopaque, stream_name: []const u8, bytes: []const u8) void,
-
-    pub fn emit(self: StreamSink, stream_name: []const u8, bytes: []const u8) void {
-        if (bytes.len == 0) return;
-        self.on_chunk(self.ctx, stream_name, bytes);
-    }
-};
+pub const StreamSink = worker.StreamSink;
+pub const DisplaySink = worker.DisplaySink;
 
 pub const ExecutionOutcome = union(enum) {
     ok,
@@ -32,6 +34,21 @@ pub const ExecutionOutcome = union(enum) {
         }
         self.* = .ok;
     }
+};
+
+pub const ExecutionTimings = struct {
+    wrap_ns: i96 = 0,
+    build_ns: i96 = 0,
+    copy_ns: i96 = 0,
+    run_ns: i96 = 0,
+    cached_hit: bool = false,
+    hot_reload: bool = true,
+};
+
+pub const ExecutorOptions = struct {
+    zig_override: ?[]const u8 = null,
+    worker_exe_override: ?[]const u8 = null,
+    hot_reload: bool = (builtin.os.tag == .linux),
 };
 
 const ActiveChild = struct {
@@ -184,21 +201,30 @@ pub const Executor = struct {
     emit_bin_arg: []u8,
     session_dir: Io.Dir,
     exec_mutex: Io.Mutex,
+
+    hot_reload: bool,
+    compiler_daemon: ?*compiler.CompilerDaemon,
+    worker_sup: ?*worker.WorkerSupervisor,
+    executing: std.atomic.Value(bool),
+    compiling: std.atomic.Value(bool),
+    last_timings: ExecutionTimings,
+
+    // Phase 2 stateless fallback state
     active: ActiveChild,
 
     pub fn init(
         gpa: std.mem.Allocator,
         io: Io,
         environ_map: *const std.process.Environ.Map,
-        zig_override: ?[]const u8,
+        opts: ExecutorOptions,
     ) !Executor {
-        const zig_exe = try resolveZigExecutable(gpa, io, environ_map, zig_override);
+        const zig_exe = try resolveZigExecutable(gpa, io, environ_map, opts.zig_override);
         errdefer gpa.free(zig_exe);
 
         const uuid = protocol.generateUuidV4(io);
         const dir_name = uuid[0..13];
 
-        // Prefer tmpfs (/dev/shm) for fast scratch compiles; fall back cleanly to /tmp.
+        // Prefer tmpfs (/dev/shm) for fast incremental workspaces; fall back cleanly to /tmp.
         const session_dir_path = blk: {
             if (builtin.os.tag == .linux) {
                 const shm_path = try std.fmt.allocPrint(gpa, "/dev/shm/zigkernel-{s}", .{dir_name});
@@ -232,6 +258,36 @@ pub const Executor = struct {
         const emit_bin_arg = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{cell_bin_path});
         errdefer gpa.free(emit_bin_arg);
 
+        var compiler_daemon: ?*compiler.CompilerDaemon = null;
+        errdefer if (compiler_daemon) |cd| cd.deinit();
+
+        var worker_sup: ?*worker.WorkerSupervisor = null;
+        errdefer if (worker_sup) |ws| ws.deinit();
+
+        if (opts.hot_reload) {
+            const worker_override = opts.worker_exe_override orelse environ_map.get("ZIGKERNEL_WORKER_EXE");
+            compiler_daemon = try compiler.CompilerDaemon.init(
+                gpa,
+                io,
+                environ_map,
+                zig_exe,
+                session_dir,
+                session_dir_path,
+                cell_src_path,
+                true, // pre-warm asynchronously in background at startup
+            );
+            worker_sup = try worker.WorkerSupervisor.init(
+                gpa,
+                io,
+                environ_map,
+                worker_override,
+                session_dir_path,
+                cell_src_path,
+            );
+            // Pre-spawn the persistent worker right away (~2 ms) so it is warm before cell 1.
+            _ = worker_sup.?.ensureWorker() catch {};
+        }
+
         return .{
             .gpa = gpa,
             .io = io,
@@ -244,12 +300,26 @@ pub const Executor = struct {
             .emit_bin_arg = emit_bin_arg,
             .session_dir = session_dir,
             .exec_mutex = .init,
+            .hot_reload = opts.hot_reload,
+            .compiler_daemon = compiler_daemon,
+            .worker_sup = worker_sup,
+            .executing = .init(false),
+            .compiling = .init(false),
+            .last_timings = .{ .hot_reload = opts.hot_reload },
             .active = .{},
         };
     }
 
     pub fn deinit(self: *Executor) void {
         _ = self.interrupt();
+        if (self.worker_sup) |ws| {
+            ws.deinit();
+            self.worker_sup = null;
+        }
+        if (self.compiler_daemon) |cd| {
+            cd.deinit();
+            self.compiler_daemon = null;
+        }
         self.session_dir.close(self.io);
         Io.Dir.cwd().deleteTree(self.io, self.session_dir_path) catch {};
         self.gpa.free(self.emit_bin_arg);
@@ -260,13 +330,135 @@ pub const Executor = struct {
         self.gpa.free(self.zig_exe);
     }
 
-    /// Forcibly terminate any active compilation or running cell process.
-    pub fn interrupt(self: *Executor) bool {
-        return self.active.interrupt(self.io);
+    pub fn workerRestarts(self: *const Executor) u64 {
+        if (self.worker_sup) |ws| return ws.workerRestarts();
+        return 0;
     }
 
-    /// Wrap, compile (Debug), and execute a Zig cell, streaming stdout/stderr live.
+    /// Forcibly terminate any active compilation or running cell process.
+    pub fn interrupt(self: *Executor) bool {
+        if (!self.hot_reload) {
+            return self.active.interrupt(self.io);
+        }
+        if (!self.executing.load(.acquire)) return false;
+
+        var hit = false;
+        if (self.compiling.load(.acquire)) {
+            if (self.compiler_daemon) |cd| {
+                cd.interrupt();
+                hit = true;
+            }
+        } else {
+            if (self.worker_sup) |ws| {
+                if (ws.interrupt()) hit = true;
+            }
+        }
+        return hit;
+    }
+
+    /// Wrap, build, and execute a Zig cell, streaming stdout/stderr/display_data live.
     pub fn executeCell(
+        self: *Executor,
+        code: []const u8,
+        sink: ?StreamSink,
+        display_sink: ?DisplaySink,
+    ) !ExecutionOutcome {
+        if (self.hot_reload) {
+            return self.executeHotReload(code, sink, display_sink);
+        }
+        return self.executeStateless(code, sink);
+    }
+
+    fn executeHotReload(
+        self: *Executor,
+        code: []const u8,
+        sink: ?StreamSink,
+        display_sink: ?DisplaySink,
+    ) !ExecutionOutcome {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+
+        const cd = self.compiler_daemon.?;
+        const ws = self.worker_sup.?;
+
+        cd.clearInterrupt();
+        ws.clearInterrupt();
+        self.executing.store(true, .release);
+        defer self.executing.store(false, .release);
+
+        const t_wrap0 = Io.Clock.Timestamp.now(self.io, .awake);
+        var wrapped = try wrapper.wrapCellForMode(self.gpa, code, true);
+        defer wrapped.deinit(self.gpa);
+        const wrap_ns = t_wrap0.untilNow(self.io).raw.nanoseconds;
+
+        if (wrapped.mode == .empty) {
+            self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
+            return .ok;
+        }
+
+        // Stage 1: Incremental rebuild via long-lived BSP daemon + sparse copy to unique .so
+        self.compiling.store(true, .release);
+        var build_res = blk: {
+            defer self.compiling.store(false, .release);
+            break :blk try cd.buildCell(wrapped.source, wrapped.header_lines);
+        };
+        defer build_res.deinit(self.gpa);
+
+        switch (build_res) {
+            .compile_error => |*diag| {
+                const moved = diag.*;
+                diag.* = .{ .ename = &.{}, .evalue = &.{}, .traceback = &.{} };
+                return .{ .err = moved };
+            },
+            .interrupted => return .{ .err = try makeInterruptedError(self.gpa) },
+            .daemon_error => |msg| {
+                const ename = try self.gpa.dupe(u8, "ToolchainError");
+                errdefer self.gpa.free(ename);
+                const evalue = try self.gpa.dupe(u8, msg);
+                errdefer self.gpa.free(evalue);
+                const tb = try self.gpa.alloc([]u8, 1);
+                errdefer self.gpa.free(tb);
+                tb[0] = try self.gpa.dupe(u8, msg);
+                return .{ .err = .{ .ename = ename, .evalue = evalue, .traceback = tb } };
+            },
+            .ok => |built| {
+                // Stage 2: Load & execute inside persistent isolated worker process
+                var run_res = try ws.runSharedLibrary(
+                    built.so_abs_path,
+                    wrapped.header_lines,
+                    sink,
+                    display_sink,
+                );
+                defer run_res.deinit(self.gpa);
+
+                switch (run_res) {
+                    .ok => |ok_info| {
+                        self.last_timings = .{
+                            .wrap_ns = wrap_ns,
+                            .build_ns = built.build_ns,
+                            .copy_ns = built.copy_ns,
+                            .run_ns = ok_info.run_ns,
+                            .cached_hit = built.cached_hit,
+                            .hot_reload = true,
+                        };
+                        return .ok;
+                    },
+                    .interrupted => return .{ .err = try makeInterruptedError(self.gpa) },
+                    .err => |*diag| {
+                        const moved = diag.*;
+                        diag.* = .{ .ename = &.{}, .evalue = &.{}, .traceback = &.{} };
+                        return .{ .err = moved };
+                    },
+                }
+            },
+        }
+    }
+
+    // ========================================================================
+    // Phase 2 Stateless Fallback (`--no-hotreload`)
+    // ========================================================================
+
+    fn executeStateless(
         self: *Executor,
         code: []const u8,
         sink: ?StreamSink,
@@ -280,14 +472,12 @@ pub const Executor = struct {
         var wrapped = try wrapper.wrapCell(self.gpa, code);
         defer wrapped.deinit(self.gpa);
 
-        // Empty cells succeed instantly without invoking the compiler.
         if (wrapped.mode == .empty) return .ok;
 
-        try writeFileAtomic(self.session_dir, self.io, "cell.zig", wrapped.source);
+        try compiler.atomicWriteFile(self.session_dir, self.io, "cell.zig", wrapped.source);
         self.session_dir.deleteFile(self.io, "cell_bin") catch {};
 
-        // Stage 1: Compile in Debug mode (warm local session cache + global cache).
-        if (try self.compileCell(wrapped.header_lines)) |err_diag| {
+        if (try self.compileStateless(wrapped.header_lines)) |err_diag| {
             return .{ .err = err_diag };
         }
         defer self.session_dir.deleteFile(self.io, "cell_bin") catch {};
@@ -296,11 +486,10 @@ pub const Executor = struct {
             return .{ .err = try makeInterruptedError(self.gpa) };
         }
 
-        // Stage 2: Execute compiled binary with concurrent stdout/stderr streaming.
         return self.runCompiledBinary(wrapped.header_lines, sink);
     }
 
-    fn compileCell(self: *Executor, header_lines: usize) !?wrapper.RemappedDiagnostics {
+    fn compileStateless(self: *Executor, header_lines: usize) !?wrapper.RemappedDiagnostics {
         var child = std.process.spawn(self.io, .{
             .argv = &.{
                 self.zig_exe,
@@ -408,8 +597,6 @@ pub const Executor = struct {
             self.active.registerChild(self.io, pid);
         }
 
-        // Stream stdout on a dedicated OS thread while streaming stderr concurrently here
-        // BEFORE calling child.wait(io), preventing any pipe deadlock and delivering live output.
         const stdout_thread = try std.Thread.spawn(.{}, pumpStdoutThread, .{StdoutPumpCtx{
             .io = self.io,
             .file = child.stdout.?,
@@ -426,7 +613,6 @@ pub const Executor = struct {
             if (n == 0) break;
             const chunk = err_buf[0..n];
 
-            // Rewrite temporary session path -> clean `cell.zig:<mapped_line>` when present.
             if (std.mem.indexOf(u8, chunk, self.session_dir_path) != null or
                 (header_lines > 0 and std.mem.indexOf(u8, chunk, "cell.zig:") != null))
             {
@@ -539,7 +725,6 @@ fn buildRuntimeError(
     const ename = try gpa.dupe(u8, ename_lit);
     errdefer gpa.free(ename);
 
-    // Keep traceback concise since full runtime stderr already streamed live to the cell.
     const tb = try gpa.alloc([]u8, 1);
     errdefer gpa.free(tb);
     tb[0] = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ ename, evalue });
@@ -549,11 +734,4 @@ fn buildRuntimeError(
         .evalue = evalue,
         .traceback = tb,
     };
-}
-
-fn writeFileAtomic(dir: Io.Dir, io: Io, sub_path: []const u8, contents: []const u8) !void {
-    var atomic = try dir.createFileAtomic(io, sub_path, .{ .replace = true });
-    defer atomic.deinit(io);
-    try atomic.file.writeStreamingAll(io, contents);
-    try atomic.replace(io);
 }

@@ -104,9 +104,9 @@ pub const KernelInfoReply = struct {
     status: []const u8 = "ok",
     protocol_version: []const u8 = protocol_version,
     implementation: []const u8 = "zigkernel",
-    implementation_version: []const u8 = "0.2.0",
+    implementation_version: []const u8 = "0.3.0",
     language_info: LanguageInfo = .{},
-    banner: []const u8 = "ZigKernel 0.2.0 — Native Zig 0.17.1 Jupyter Kernel",
+    banner: []const u8 = "ZigKernel 0.3.0 — Native Zig 0.17.1 Hot-Reload Jupyter Kernel",
     debugger: bool = false,
     help_links: []const HelpLink = &.{
         .{ .text = "Zig Documentation", .url = "https://ziglang.org/documentation/master/" },
@@ -168,6 +168,29 @@ pub const IsCompleteReply = struct {
     status: []const u8,
     indent: []const u8 = "",
 };
+
+/// Build a Jupyter `display_data` content JSON object `{ "data": { <mime>: <data> }, "metadata": {}, "transient": {} }`.
+pub fn buildDisplayDataJson(gpa: std.mem.Allocator, mime: []const u8, data: []const u8) ![]u8 {
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    try jw.objectField("data");
+    try jw.beginObject();
+    try jw.objectField(mime);
+    try jw.write(data);
+    try jw.endObject();
+    try jw.objectField("metadata");
+    try jw.beginObject();
+    try jw.endObject();
+    try jw.objectField("transient");
+    try jw.beginObject();
+    try jw.endObject();
+    try jw.endObject();
+
+    return out.toOwnedSlice();
+}
 
 /// Zero-copy view over a received multipart wire message.
 pub const WireMessageView = struct {
