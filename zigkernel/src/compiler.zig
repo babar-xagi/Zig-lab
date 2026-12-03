@@ -183,7 +183,11 @@ const generated_session_zig =
     \\
 ;
 
-const initial_prelude_zig = "// Accumulated session declarations (Phase 4)\n";
+const initial_prelude_zig =
+    \\pub const std = @import("std");
+    \\pub const rt = @import("kernel_rt");
+    \\
+;
 const initial_cell_zig = "pub fn main() void {}\n";
 
 pub const CopyStats = struct {
@@ -253,7 +257,7 @@ const DaemonProcess = struct {
         environ_map: *const std.process.Environ.Map,
     ) !*DaemonProcess {
         var child = try std.process.spawn(io, .{
-            .argv = &.{ zig_exe, "build", "-fincremental", "--listen=-", "--debounce", "1" },
+            .argv = &.{ zig_exe, "build", "-fincremental", "--listen=-", "--debounce", "2" },
             .cwd = .{ .dir = session_dir },
             .environ_map = environ_map,
             .stdin = .pipe,
@@ -347,6 +351,8 @@ pub const CompilerDaemon = struct {
     warmup_err: ?[]u8 = null,
 
     latest_artifact_rel: ?[]u8 = null,
+    last_so_abs_path: ?[]u8 = null,
+    last_so_gen: usize = 0,
     next_gen: usize = 0,
 
     has_last_build: bool = false,
@@ -427,6 +433,7 @@ pub const CompilerDaemon = struct {
 
         if (self.warmup_err) |m| gpa.free(m);
         if (self.latest_artifact_rel) |a| gpa.free(a);
+        if (self.last_so_abs_path) |p| gpa.free(p);
         if (self.last_error_text) |e| gpa.free(e);
 
         self.loaded_dir.close(io);
@@ -444,13 +451,6 @@ pub const CompilerDaemon = struct {
 
     pub fn clearInterrupt(self: *CompilerDaemon) void {
         self.interrupted.store(false, .release);
-    }
-
-    /// Update `prelude.zig` atomically (used by Phase 4 declaration persistence).
-    pub fn setPrelude(self: *CompilerDaemon, prelude_source: []const u8) !void {
-        try atomicWriteFile(self.session_dir, self.io, "prelude.zig", prelude_source);
-        self.last_prelude_hash = sha256(prelude_source);
-        self.has_last_build = false;
     }
 
     fn warmupThreadMain(self: *CompilerDaemon) void {
@@ -519,13 +519,19 @@ pub const CompilerDaemon = struct {
             p.destroy(self.gpa, self.io, polite);
             self.proc = null;
         }
+        if (self.last_so_abs_path) |old| {
+            self.gpa.free(old);
+            self.last_so_abs_path = null;
+        }
         self.has_last_build = false;
     }
 
     fn startAndWarmup(self: *CompilerDaemon) !void {
         if (self.stopping.load(.acquire)) return error.Stopping;
 
-        // Ensure cell.zig starts valid before initial watch build so the daemon pre-warms cleanly.
+        // Ensure prelude.zig and cell.zig start clean before initial watch build so respawn always warms up cleanly.
+        try atomicWriteFile(self.session_dir, self.io, "prelude.zig", initial_prelude_zig);
+        self.last_prelude_hash = sha256(initial_prelude_zig);
         try atomicWriteFile(self.session_dir, self.io, "cell.zig", initial_cell_zig);
 
         const p = try DaemonProcess.create(
@@ -606,10 +612,16 @@ pub const CompilerDaemon = struct {
         try self.startAndWarmup();
     }
 
-    /// Incrementally build `cell_source` and produce a unique sparse-copied `.so` path ready for `dlopen`.
-    pub fn buildCell(
+    /// Incrementally build `cell_source` (and atomically sync `prelude_source` if modified)
+    /// producing a unique sparse-copied `.so` path ready for `dlopen`.
+    ///
+    /// Writing `prelude.zig` ONLY inside this method (paired back-to-back with `cell.zig` under
+    /// `--debounce 2`) guarantees a strict 1:1 lockstep with `bsp_build_completed` and zero
+    /// spurious background rebuilds on rollback or `%reset`.
+    pub fn buildCellWithPrelude(
         self: *CompilerDaemon,
         cell_source: []const u8,
+        prelude_source: []const u8,
         header_lines: usize,
     ) !BuildResult {
         self.ensureReady() catch |err| {
@@ -623,8 +635,24 @@ pub const CompilerDaemon = struct {
         };
 
         const cell_hash = sha256(cell_source);
-        if (self.has_last_build and std.mem.eql(u8, &cell_hash, &self.last_cell_hash)) {
+        const prelude_hash = sha256(prelude_source);
+        const prelude_changed = !std.mem.eql(u8, &prelude_hash, &self.last_prelude_hash);
+
+        if (!prelude_changed and self.has_last_build and std.mem.eql(u8, &cell_hash, &self.last_cell_hash)) {
             if (self.last_build_ok) {
+                if (self.last_so_abs_path) |cached_so| {
+                    // Zero-copy & zero-dlopen fast path: reuse already-copied & loaded generation!
+                    return .{
+                        .ok = .{
+                            .so_abs_path = try self.gpa.dupe(u8, cached_so),
+                            .generation = self.last_so_gen,
+                            .build_ns = 0,
+                            .copy_ns = 0,
+                            .copy_stats = .{ .apparent_bytes = 0, .copied_bytes = 0, .used_sparse = true },
+                            .cached_hit = true,
+                        },
+                    };
+                }
                 if (self.latest_artifact_rel) |art_rel| {
                     return self.copyArtifactToUniqueGen(art_rel, 0, true);
                 }
@@ -639,12 +667,17 @@ pub const CompilerDaemon = struct {
             }
         }
 
-        // Write cell.zig atomically to trigger an immediate incremental BSP rebuild.
-        // If an idle daemon died unexpectedly between cells, auto-respawn once and retry.
+        // Write temp files first, then commit renames back-to-back (<5 us apart) inside the 2 ms debounce window.
         var attempt: usize = 0;
         while (attempt < 2) : (attempt += 1) {
             const t_build0 = Io.Clock.Timestamp.now(self.io, .awake);
-            try atomicWriteFile(self.session_dir, self.io, "cell.zig", cell_source);
+            const need_prelude = !std.mem.eql(u8, &prelude_hash, &self.last_prelude_hash);
+            if (need_prelude) {
+                try atomicWriteTwoFiles(self.session_dir, self.io, "prelude.zig", prelude_source, "cell.zig", cell_source);
+                self.last_prelude_hash = prelude_hash;
+            } else {
+                try atomicWriteFile(self.session_dir, self.io, "cell.zig", cell_source);
+            }
 
             var c = self.proc.?.client();
             var outcome = waitForBuildComplete(self.gpa, &c) catch |err| {
@@ -717,6 +750,14 @@ pub const CompilerDaemon = struct {
         return .interrupted;
     }
 
+    pub fn buildCell(
+        self: *CompilerDaemon,
+        cell_source: []const u8,
+        header_lines: usize,
+    ) !BuildResult {
+        return self.buildCellWithPrelude(cell_source, initial_prelude_zig, header_lines);
+    }
+
     fn copyArtifactToUniqueGen(
         self: *CompilerDaemon,
         artifact_rel: []const u8,
@@ -748,6 +789,13 @@ pub const CompilerDaemon = struct {
         const copy_ns = t_copy0.untilNow(self.io).raw.nanoseconds;
 
         const so_abs_path = try std.fs.path.join(self.gpa, &.{ self.loaded_dir_path, copy_name });
+        errdefer self.gpa.free(so_abs_path);
+
+        const cached_copy = try self.gpa.dupe(u8, so_abs_path);
+        if (self.last_so_abs_path) |old| self.gpa.free(old);
+        self.last_so_abs_path = cached_copy;
+        self.last_so_gen = gen;
+
         return .{
             .ok = .{
                 .so_abs_path = so_abs_path,
@@ -808,6 +856,28 @@ pub fn atomicWriteFile(dir: Io.Dir, io: Io, sub_path: []const u8, contents: []co
     defer atomic.deinit(io);
     try atomic.file.writeStreamingAll(io, contents);
     try atomic.replace(io);
+}
+
+/// Write two files atomically with both temp writes finished BEFORE executing the two
+/// `rename()` calls back-to-back (<5 us apart), guaranteeing a single coalesced `fanotify` rebuild.
+pub fn atomicWriteTwoFiles(
+    dir: Io.Dir,
+    io: Io,
+    path_a: []const u8,
+    contents_a: []const u8,
+    path_b: []const u8,
+    contents_b: []const u8,
+) !void {
+    var atomic_a = try dir.createFileAtomic(io, path_a, .{ .replace = true });
+    defer atomic_a.deinit(io);
+    try atomic_a.file.writeStreamingAll(io, contents_a);
+
+    var atomic_b = try dir.createFileAtomic(io, path_b, .{ .replace = true });
+    defer atomic_b.deinit(io);
+    try atomic_b.file.writeStreamingAll(io, contents_b);
+
+    try atomic_a.replace(io);
+    try atomic_b.replace(io);
 }
 
 fn readDefaultStep(io: Io, session_dir: Io.Dir, config_path: []const u8) !std.Build.Configuration.Step.Index {

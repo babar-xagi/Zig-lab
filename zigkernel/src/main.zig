@@ -1,4 +1,4 @@
-//! `zigkernel` — Native Zig Hot-Reload Jupyter Kernel (Phase 3).
+//! `zigkernel` — Native Zig Hot-Reload Stateful Jupyter Kernel (Phase 4).
 //!
 //! Usage:
 //!   zigkernel <connection_file>
@@ -18,17 +18,18 @@ pub const zmq = @import("zmq.zig");
 pub const protocol = @import("protocol.zig");
 pub const kernel_rt = @import("kernel_rt.zig");
 pub const wrapper = @import("wrapper.zig");
+pub const session = @import("session.zig");
 pub const compiler = @import("compiler.zig");
 pub const worker = @import("worker.zig");
 pub const executor = @import("executor.zig");
 pub const kernel = @import("kernel.zig");
 pub const install = @import("install.zig");
 
-pub const version_string = "0.3.0";
+pub const version_string = "0.4.0";
 
 fn printUsage(w: *Io.Writer) !void {
     try w.writeAll(
-        \\zigkernel — Native Zig Hot-Reload Jupyter Kernel (Phase 3)
+        \\zigkernel — Native Zig Hot-Reload Stateful Jupyter Kernel (Phase 4)
         \\
         \\Usage:
         \\  zigkernel <connection_file>              Start kernel using Jupyter connection JSON
@@ -183,6 +184,7 @@ test {
     _ = protocol;
     _ = kernel_rt;
     _ = wrapper;
+    _ = session;
     _ = compiler;
     _ = worker;
     _ = executor;

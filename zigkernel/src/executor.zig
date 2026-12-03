@@ -1,13 +1,15 @@
-//! Phase 3 Hot-Reload Cell Executor (with Phase 2 stateless fallback).
+//! Phase 4 Stateful Hot-Reload Cell Executor (with Phase 2 stateless fallback).
 //!
 //! Default fast path (`hot_reload = true` on Linux):
-//!   1. Wraps each cell in-process (`wrapper.zig`) with fixed line offsets.
+//!   1. Classifies and prepares each cell in-process (`session.zig`) via `std.zig.Ast`:
+//!      magics (`%reset`, `%vars`), declarations (`prelude.zig`), live variables (`SlotStore`),
+//!      stale-variable invalidation, and trailing expression echoing (`rt.show(...)`).
 //!   2. Rebuilds `libsession.so` via the long-lived BSP compiler daemon (`compiler.zig`)
-//!      running `zig build -fincremental --listen=- --debounce 1` in a tmpfs session folder.
+//!      running `zig build -fincremental --listen=- --debounce 2` in a tmpfs session folder.
 //!   3. Sparse-copies `(local_cache)` `.so` to a unique generation path (`session_gen_<N>.so`).
 //!   4. Loads (`dlopen`, never `dlclose`) and executes inside the isolated persistent worker
-//!      process (`worker.zig`), streaming `stdout`, `stderr`, and `display_data` live and
-//!      automatically restarting the worker after any panic, segfault, or `interrupt_request`.
+//!      process (`worker.zig`), streaming `stdout`, `stderr`, `display_data`, and `execute_result`
+//!      live and automatically restarting the worker after any panic, segfault, or interrupt.
 //!
 //! Fallback path (`--no-hotreload`):
 //!   Stateless `zig build-exe` compilation & execution (Phase 2).
@@ -17,11 +19,13 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const protocol = @import("protocol.zig");
 const wrapper = @import("wrapper.zig");
+const session = @import("session.zig");
 const compiler = @import("compiler.zig");
 const worker = @import("worker.zig");
 
 pub const StreamSink = worker.StreamSink;
 pub const DisplaySink = worker.DisplaySink;
+pub const ResultSink = worker.ResultSink;
 
 pub const ExecutionOutcome = union(enum) {
     ok,
@@ -203,6 +207,7 @@ pub const Executor = struct {
     exec_mutex: Io.Mutex,
 
     hot_reload: bool,
+    session_state: session.SessionState,
     compiler_daemon: ?*compiler.CompilerDaemon,
     worker_sup: ?*worker.WorkerSupervisor,
     executing: std.atomic.Value(bool),
@@ -301,6 +306,7 @@ pub const Executor = struct {
             .session_dir = session_dir,
             .exec_mutex = .init,
             .hot_reload = opts.hot_reload,
+            .session_state = session.SessionState.init(gpa),
             .compiler_daemon = compiler_daemon,
             .worker_sup = worker_sup,
             .executing = .init(false),
@@ -312,6 +318,7 @@ pub const Executor = struct {
 
     pub fn deinit(self: *Executor) void {
         _ = self.interrupt();
+        self.session_state.deinit();
         if (self.worker_sup) |ws| {
             ws.deinit();
             self.worker_sup = null;
@@ -356,15 +363,16 @@ pub const Executor = struct {
         return hit;
     }
 
-    /// Wrap, build, and execute a Zig cell, streaming stdout/stderr/display_data live.
+    /// Wrap, build, and execute a Zig cell, streaming stdout/stderr/display_data/execute_result live.
     pub fn executeCell(
         self: *Executor,
         code: []const u8,
         sink: ?StreamSink,
         display_sink: ?DisplaySink,
+        result_sink: ?ResultSink,
     ) !ExecutionOutcome {
         if (self.hot_reload) {
-            return self.executeHotReload(code, sink, display_sink);
+            return self.executeHotReload(code, sink, display_sink, result_sink);
         }
         return self.executeStateless(code, sink);
     }
@@ -374,6 +382,7 @@ pub const Executor = struct {
         code: []const u8,
         sink: ?StreamSink,
         display_sink: ?DisplaySink,
+        result_sink: ?ResultSink,
     ) !ExecutionOutcome {
         self.exec_mutex.lockUncancelable(self.io);
         defer self.exec_mutex.unlock(self.io);
@@ -387,67 +396,103 @@ pub const Executor = struct {
         defer self.executing.store(false, .release);
 
         const t_wrap0 = Io.Clock.Timestamp.now(self.io, .awake);
-        var wrapped = try wrapper.wrapCellForMode(self.gpa, code, true);
-        defer wrapped.deinit(self.gpa);
+        var prep = try self.session_state.prepareCell(code);
+        defer prep.deinit(self.gpa);
         const wrap_ns = t_wrap0.untilNow(self.io).raw.nanoseconds;
 
-        if (wrapped.mode == .empty) {
-            self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
-            return .ok;
-        }
-
-        // Stage 1: Incremental rebuild via long-lived BSP daemon + sparse copy to unique .so
-        self.compiling.store(true, .release);
-        var build_res = blk: {
-            defer self.compiling.store(false, .release);
-            break :blk try cd.buildCell(wrapped.source, wrapped.header_lines);
-        };
-        defer build_res.deinit(self.gpa);
-
-        switch (build_res) {
-            .compile_error => |*diag| {
+        switch (prep) {
+            .empty => {
+                self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
+                return .ok;
+            },
+            .magic_reset => {
+                self.session_state.clear();
+                ws.clearSlots();
+                if (sink) |s| s.emit("stdout", "Session reset: cleared declarations and variables.\n");
+                self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
+                return .ok;
+            },
+            .magic_vars => |report| {
+                if (sink) |s| s.emit("stdout", report);
+                self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
+                return .ok;
+            },
+            .stale_error => |*diag| {
                 const moved = diag.*;
                 diag.* = .{ .ename = &.{}, .evalue = &.{}, .traceback = &.{} };
+                self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
                 return .{ .err = moved };
             },
-            .interrupted => return .{ .err = try makeInterruptedError(self.gpa) },
-            .daemon_error => |msg| {
-                const ename = try self.gpa.dupe(u8, "ToolchainError");
-                errdefer self.gpa.free(ename);
-                const evalue = try self.gpa.dupe(u8, msg);
-                errdefer self.gpa.free(evalue);
-                const tb = try self.gpa.alloc([]u8, 1);
-                errdefer self.gpa.free(tb);
-                tb[0] = try self.gpa.dupe(u8, msg);
-                return .{ .err = .{ .ename = ename, .evalue = evalue, .traceback = tb } };
-            },
-            .ok => |built| {
-                // Stage 2: Load & execute inside persistent isolated worker process
-                var run_res = try ws.runSharedLibrary(
-                    built.so_abs_path,
-                    wrapped.header_lines,
-                    sink,
-                    display_sink,
-                );
-                defer run_res.deinit(self.gpa);
+            .compile => |*c| {
+                // Stage 1: Incremental rebuild via long-lived BSP daemon + sparse copy to unique .so
+                self.compiling.store(true, .release);
+                var build_res = blk: {
+                    defer self.compiling.store(false, .release);
+                    break :blk try cd.buildCellWithPrelude(c.cell_source, c.prelude_source, c.header_lines);
+                };
+                defer build_res.deinit(self.gpa);
 
-                switch (run_res) {
-                    .ok => |ok_info| {
-                        self.last_timings = .{
-                            .wrap_ns = wrap_ns,
-                            .build_ns = built.build_ns,
-                            .copy_ns = built.copy_ns,
-                            .run_ns = ok_info.run_ns,
-                            .cached_hit = built.cached_hit,
-                            .hot_reload = true,
-                        };
-                        return .ok;
-                    },
-                    .interrupted => return .{ .err = try makeInterruptedError(self.gpa) },
-                    .err => |*diag| {
+                switch (build_res) {
+                    .compile_error => |*diag| {
+                        // Transactional rollback: discard c.staged without writing prelude.zig to disk!
                         const moved = diag.*;
                         diag.* = .{ .ename = &.{}, .evalue = &.{}, .traceback = &.{} };
                         return .{ .err = moved };
+                    },
+                    .interrupted => return .{ .err = try makeInterruptedError(self.gpa) },
+                    .daemon_error => |msg| {
+                        const ename = try self.gpa.dupe(u8, "ToolchainError");
+                        errdefer self.gpa.free(ename);
+                        const evalue = try self.gpa.dupe(u8, msg);
+                        errdefer self.gpa.free(evalue);
+                        const tb = try self.gpa.alloc([]u8, 1);
+                        errdefer self.gpa.free(tb);
+                        tb[0] = try self.gpa.dupe(u8, msg);
+                        return .{ .err = .{ .ename = ename, .evalue = evalue, .traceback = tb } };
+                    },
+                    .ok => |built| {
+                        // Evict worker slots invalidated by redefined declarations before running.
+                        for (c.staged.invalidated_slots.items) |slot_name| {
+                            ws.deleteSlot(slot_name);
+                        }
+
+                        const restarts_before = ws.workerRestarts();
+
+                        // Stage 2: Load & execute inside persistent isolated worker process
+                        var run_res = try ws.runSharedLibrary(
+                            built.so_abs_path,
+                            c.header_lines,
+                            sink,
+                            display_sink,
+                            result_sink,
+                        );
+                        defer run_res.deinit(self.gpa);
+
+                        if (ws.workerRestarts() != restarts_before) {
+                            // Worker crashed or was killed: declarations survive, live worker vars are lost.
+                            self.session_state.markLiveVarsLost();
+                        }
+
+                        switch (run_res) {
+                            .ok => |ok_info| {
+                                self.session_state.commit(&c.staged);
+                                self.last_timings = .{
+                                    .wrap_ns = wrap_ns,
+                                    .build_ns = built.build_ns,
+                                    .copy_ns = built.copy_ns,
+                                    .run_ns = ok_info.run_ns,
+                                    .cached_hit = built.cached_hit,
+                                    .hot_reload = true,
+                                };
+                                return .ok;
+                            },
+                            .interrupted => return .{ .err = try makeInterruptedError(self.gpa) },
+                            .err => |*diag| {
+                                const moved = diag.*;
+                                diag.* = .{ .ename = &.{}, .evalue = &.{}, .traceback = &.{} };
+                                return .{ .err = moved };
+                            },
+                        }
                     },
                 }
             },

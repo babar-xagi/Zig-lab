@@ -104,9 +104,9 @@ pub const KernelInfoReply = struct {
     status: []const u8 = "ok",
     protocol_version: []const u8 = protocol_version,
     implementation: []const u8 = "zigkernel",
-    implementation_version: []const u8 = "0.3.0",
+    implementation_version: []const u8 = "0.4.0",
     language_info: LanguageInfo = .{},
-    banner: []const u8 = "ZigKernel 0.3.0 — Native Zig 0.17.1 Hot-Reload Jupyter Kernel",
+    banner: []const u8 = "ZigKernel 0.4.0 — Native Zig 0.17.1 Hot-Reload Stateful Jupyter Kernel",
     debugger: bool = false,
     help_links: []const HelpLink = &.{
         .{ .text = "Zig Documentation", .url = "https://ziglang.org/documentation/master/" },
@@ -185,6 +185,28 @@ pub fn buildDisplayDataJson(gpa: std.mem.Allocator, mime: []const u8, data: []co
     try jw.beginObject();
     try jw.endObject();
     try jw.objectField("transient");
+    try jw.beginObject();
+    try jw.endObject();
+    try jw.endObject();
+
+    return out.toOwnedSlice();
+}
+
+/// Build a Jupyter `execute_result` content JSON object `{ "execution_count": N, "data": { "text/plain": <text> }, "metadata": {} }`.
+pub fn buildExecuteResultJson(gpa: std.mem.Allocator, execution_count: u64, text_plain: []const u8) ![]u8 {
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    try jw.objectField("execution_count");
+    try jw.write(execution_count);
+    try jw.objectField("data");
+    try jw.beginObject();
+    try jw.objectField("text/plain");
+    try jw.write(text_plain);
+    try jw.endObject();
+    try jw.objectField("metadata");
     try jw.beginObject();
     try jw.endObject();
     try jw.endObject();

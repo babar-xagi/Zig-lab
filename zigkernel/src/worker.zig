@@ -36,6 +36,15 @@ pub const DisplaySink = struct {
     }
 };
 
+pub const ResultSink = struct {
+    ctx: *anyopaque,
+    on_result: *const fn (ctx: *anyopaque, text_plain: []const u8) void,
+
+    pub fn emit(self: ResultSink, text_plain: []const u8) void {
+        self.on_result(self.ctx, text_plain);
+    }
+};
+
 const FrameTag = enum(u8) {
     hello = 1,
     run = 2,
@@ -43,6 +52,9 @@ const FrameTag = enum(u8) {
     display = 4,
     done = 5,
     shutdown = 6,
+    execute_result = 7,
+    clear_slots = 8,
+    delete_slot = 9,
 
     fn fromByte(b: u8) ?FrameTag {
         return switch (b) {
@@ -52,6 +64,9 @@ const FrameTag = enum(u8) {
             4 => .display,
             5 => .done,
             6 => .shutdown,
+            7 => .execute_result,
+            8 => .clear_slots,
+            9 => .delete_slot,
             else => null,
         };
     }
@@ -180,23 +195,72 @@ pub const SlotStore = struct {
         self.map.deinit(self.gpa);
     }
 
-    pub fn getOrCreate(
+    pub fn clearAll(self: *SlotStore) void {
+        var it = self.map.iterator();
+        while (it.next()) |kv| {
+            self.gpa.free(kv.key_ptr.*);
+            freeAligned(self.gpa, kv.value_ptr.bytes, kv.value_ptr.alignment);
+        }
+        self.map.clearRetainingCapacity();
+    }
+
+    pub fn delete(self: *SlotStore, name: []const u8) bool {
+        if (self.map.fetchRemove(name)) |kv| {
+            self.gpa.free(kv.key);
+            freeAligned(self.gpa, kv.value.bytes, kv.value.alignment);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn getOrCreateWithMode(
         self: *SlotStore,
         name: []const u8,
         size: usize,
         alignment: usize,
         type_hash: u64,
-        created_out: *u8,
+        mode: kernel_rt.SlotMode,
+        status_out: *u8,
     ) ?*anyopaque {
         const eff_size = @max(size, 1);
-        const eff_align = std.math.ceilPowerOfTwo(usize, @max(alignment, 1)) catch return null;
+        const eff_align = std.math.ceilPowerOfTwo(usize, @max(alignment, 1)) catch {
+            status_out.* = @intFromEnum(kernel_rt.SlotStatus.missing);
+            return null;
+        };
 
         if (self.map.getPtr(name)) |entry| {
+            if (mode == .reset) {
+                if (entry.size == eff_size and entry.alignment == eff_align) {
+                    @memset(entry.bytes, 0);
+                    entry.type_hash = type_hash;
+                } else {
+                    const new_buf = allocAlignedZeroed(self.gpa, eff_size, eff_align) catch {
+                        status_out.* = @intFromEnum(kernel_rt.SlotStatus.missing);
+                        return null;
+                    };
+                    freeAligned(self.gpa, entry.bytes, entry.alignment);
+                    entry.* = .{
+                        .bytes = new_buf,
+                        .alignment = eff_align,
+                        .size = eff_size,
+                        .type_hash = type_hash,
+                    };
+                }
+                status_out.* = @intFromEnum(kernel_rt.SlotStatus.created);
+                return @ptrCast(entry.bytes.ptr);
+            }
+
             if (entry.size != eff_size or entry.alignment != eff_align or entry.type_hash != type_hash) {
+                status_out.* = @intFromEnum(kernel_rt.SlotStatus.type_mismatch);
                 return null;
             }
-            created_out.* = 0;
+            status_out.* = @intFromEnum(kernel_rt.SlotStatus.existing);
             return @ptrCast(entry.bytes.ptr);
+        }
+
+        if (mode == .get_existing) {
+            status_out.* = @intFromEnum(kernel_rt.SlotStatus.missing);
+            return null;
         }
 
         const key_copy = self.gpa.dupe(u8, name) catch return null;
@@ -212,8 +276,19 @@ pub const SlotStore = struct {
             .type_hash = type_hash,
         }) catch return null;
 
-        created_out.* = 1;
+        status_out.* = @intFromEnum(kernel_rt.SlotStatus.created);
         return @ptrCast(mem_buf.ptr);
+    }
+
+    pub fn getOrCreate(
+        self: *SlotStore,
+        name: []const u8,
+        size: usize,
+        alignment: usize,
+        type_hash: u64,
+        created_out: *u8,
+    ) ?*anyopaque {
+        return self.getOrCreateWithMode(name, size, alignment, type_hash, .get_or_create, created_out);
     }
 
     fn allocAlignedZeroed(gpa: std.mem.Allocator, size: usize, alignment: usize) ![]u8 {
@@ -278,6 +353,11 @@ const WorkerContext = struct {
         writeFrame(self.stream, self.io, .display, buf) catch {};
     }
 
+    fn onShowResult(ctx_ptr: ?*anyopaque, ptr: [*]const u8, len: usize) callconv(.c) void {
+        const self: *WorkerContext = @ptrCast(@alignCast(ctx_ptr orelse return));
+        writeFrame(self.stream, self.io, .execute_result, ptr[0..len]) catch {};
+    }
+
     fn onReportError(ctx_ptr: ?*anyopaque, ptr: [*]const u8, len: usize) callconv(.c) void {
         const self: *WorkerContext = @ptrCast(@alignCast(ctx_ptr orelse return));
         self.reported_error.clearRetainingCapacity();
@@ -291,10 +371,16 @@ const WorkerContext = struct {
         size: usize,
         alignment: usize,
         type_hash: u64,
-        created_out: *u8,
+        mode_raw: u8,
+        status_out: *u8,
     ) callconv(.c) ?*anyopaque {
         const self: *WorkerContext = @ptrCast(@alignCast(ctx_ptr orelse return null));
-        return self.slots.getOrCreate(name_ptr[0..name_len], size, alignment, type_hash, created_out);
+        const mode: kernel_rt.SlotMode = switch (mode_raw) {
+            1 => .reset,
+            2 => .get_existing,
+            else => .get_or_create,
+        };
+        return self.slots.getOrCreateWithMode(name_ptr[0..name_len], size, alignment, type_hash, mode, status_out);
     }
 };
 
@@ -359,6 +445,9 @@ pub fn runWorkerMain(init: std.process.Init, port: u16, token: []const u8) !void
     // Never call dlclose during the worker's lifetime: keep all loaded handles alive.
     var loaded_libs: std.ArrayList(std.DynLib) = .empty;
     defer loaded_libs.deinit(gpa);
+    var last_so_path: std.ArrayList(u8) = .empty;
+    defer last_so_path.deinit(gpa);
+    var last_zk_run: ?ZkRunFn = null;
 
     const args_vec = init.minimal.args.vector;
     const env_slice = init.minimal.environ.block.slice;
@@ -368,6 +457,7 @@ pub fn runWorkerMain(init: std.process.Init, port: u16, token: []const u8) !void
         .ctx = &ctx,
         .write_stream = WorkerContext.onWriteStream,
         .display_data = WorkerContext.onDisplayData,
+        .show_result = WorkerContext.onShowResult,
         .report_error = WorkerContext.onReportError,
         .get_slot = WorkerContext.onGetSlot,
         .argc = if (builtin.os.tag != .windows) args_vec.len else 0,
@@ -381,6 +471,14 @@ pub fn runWorkerMain(init: std.process.Init, port: u16, token: []const u8) !void
 
         switch (frame.tag) {
             .shutdown => break,
+            .clear_slots => {
+                ctx.slots.clearAll();
+                try sendDoneFrame(gpa, stream, io, .ok, 0, "");
+            },
+            .delete_slot => {
+                _ = ctx.slots.delete(frame.payload);
+                try sendDoneFrame(gpa, stream, io, .ok, 0, "");
+            },
             .run => {
                 if (frame.payload.len < 6) {
                     try sendDoneFrame(gpa, stream, io, .load_error, 1, "Malformed RUN command");
@@ -403,31 +501,39 @@ pub fn runWorkerMain(init: std.process.Init, port: u16, token: []const u8) !void
 
                 ctx.reported_error.clearRetainingCapacity();
 
-                var lib = std.DynLib.open(so_path) catch |err| {
-                    flushStdioAndEmitFence(io, fence);
-                    const dl_err: []const u8 = if (builtin.link_libc)
-                        if (std.mem.span(std.c.dlerror())) |e| e else @errorName(err)
-                    else
-                        @errorName(err);
-                    const msg = std.fmt.allocPrint(gpa, "dlopen('{s}') failed: {s}", .{ so_path, dl_err }) catch "dlopen failed";
-                    defer if (msg.ptr != "dlopen failed".ptr) gpa.free(msg);
-                    try sendDoneFrame(gpa, stream, io, .load_error, 1, msg);
-                    continue;
-                };
+                const zk_run: ZkRunFn = if (last_zk_run != null and std.mem.eql(u8, last_so_path.items, so_path))
+                    last_zk_run.?
+                else blk: {
+                    var lib = std.DynLib.open(so_path) catch |err| {
+                        flushStdioAndEmitFence(io, fence);
+                        const dl_err: []const u8 = if (builtin.link_libc)
+                            if (std.mem.span(std.c.dlerror())) |e| e else @errorName(err)
+                        else
+                            @errorName(err);
+                        const msg = std.fmt.allocPrint(gpa, "dlopen('{s}') failed: {s}", .{ so_path, dl_err }) catch "dlopen failed";
+                        defer if (msg.ptr != "dlopen failed".ptr) gpa.free(msg);
+                        try sendDoneFrame(gpa, stream, io, .load_error, 1, msg);
+                        continue;
+                    };
 
-                // Retain handle for worker lifetime (never dlclose).
-                loaded_libs.append(gpa, lib) catch {
-                    lib.close();
-                    flushStdioAndEmitFence(io, fence);
-                    try sendDoneFrame(gpa, stream, io, .load_error, 1, "OutOfMemory retaining DynLib");
-                    continue;
-                };
-                const stored = &loaded_libs.items[loaded_libs.items.len - 1];
+                    // Retain handle for worker lifetime (never dlclose).
+                    loaded_libs.append(gpa, lib) catch {
+                        lib.close();
+                        flushStdioAndEmitFence(io, fence);
+                        try sendDoneFrame(gpa, stream, io, .load_error, 1, "OutOfMemory retaining DynLib");
+                        continue;
+                    };
+                    const stored = &loaded_libs.items[loaded_libs.items.len - 1];
 
-                const zk_run = stored.lookup(ZkRunFn, "zk_run") orelse {
-                    flushStdioAndEmitFence(io, fence);
-                    try sendDoneFrame(gpa, stream, io, .load_error, 1, "Symbol 'zk_run' not found in session library");
-                    continue;
+                    const sym = stored.lookup(ZkRunFn, "zk_run") orelse {
+                        flushStdioAndEmitFence(io, fence);
+                        try sendDoneFrame(gpa, stream, io, .load_error, 1, "Symbol 'zk_run' not found in session library");
+                        continue;
+                    };
+                    last_so_path.clearRetainingCapacity();
+                    last_so_path.appendSlice(gpa, so_path) catch {};
+                    last_zk_run = sym;
+                    break :blk sym;
                 };
 
                 const rc = zk_run(&host);
@@ -481,6 +587,7 @@ const PipeSyncState = struct {
     stderr_fence_seen: bool = false,
     stdout_eof: bool = false,
     stderr_eof: bool = false,
+    stderr_skip_internal: bool = false,
 
     stderr_tail: std.ArrayList(u8) = .empty,
 
@@ -503,6 +610,7 @@ const PipeSyncState = struct {
         self.cell_src_path = cell_src_path;
         self.stdout_fence_seen = false;
         self.stderr_fence_seen = false;
+        self.stderr_skip_internal = false;
         self.stderr_tail.clearRetainingCapacity();
     }
 
@@ -773,7 +881,34 @@ pub const WorkerSupervisor = struct {
         return w;
     }
 
-    /// Execute `so_abs_path` in the persistent isolated worker, streaming live stdout/stderr/display.
+    /// Clear all persistent worker slots in place without restarting the worker (`%reset`).
+    pub fn clearSlots(self: *WorkerSupervisor) void {
+        const w = self.worker orelse return;
+        w.sync.mutex.lockUncancelable(self.io);
+        const dead = w.sync.stdout_eof or w.sync.stderr_eof;
+        w.sync.mutex.unlock(self.io);
+        if (dead) return;
+
+        writeFrame(w.stream, self.io, .clear_slots, &.{}) catch return;
+        var reply = readFrame(self.gpa, &w.reader.interface, 4096) catch return;
+        reply.deinit(self.gpa);
+    }
+
+    /// Delete a single named persistent worker slot in place (stale slot invalidation).
+    pub fn deleteSlot(self: *WorkerSupervisor, name: []const u8) void {
+        if (name.len == 0) return;
+        const w = self.worker orelse return;
+        w.sync.mutex.lockUncancelable(self.io);
+        const dead = w.sync.stdout_eof or w.sync.stderr_eof;
+        w.sync.mutex.unlock(self.io);
+        if (dead) return;
+
+        writeFrame(w.stream, self.io, .delete_slot, name) catch return;
+        var reply = readFrame(self.gpa, &w.reader.interface, 4096) catch return;
+        reply.deinit(self.gpa);
+    }
+
+    /// Execute `so_abs_path` in the persistent isolated worker, streaming live stdout/stderr/display/result.
     /// Automatically restarts the worker after any crash or kill so subsequent cells run cleanly.
     pub fn runSharedLibrary(
         self: *WorkerSupervisor,
@@ -781,6 +916,7 @@ pub const WorkerSupervisor = struct {
         header_lines: usize,
         sink: ?StreamSink,
         display_sink: ?DisplaySink,
+        result_sink: ?ResultSink,
     ) !WorkerOutcome {
         const w = self.ensureWorker() catch |err| {
             return .{ .err = try makeSimpleError(self.gpa, "WorkerError", "Failed to start worker process", err) };
@@ -828,6 +964,9 @@ pub const WorkerSupervisor = struct {
                         }
                     }
                 },
+                .execute_result => {
+                    if (result_sink) |rs| rs.emit(frame.payload);
+                },
                 .done => {
                     // Wait until both stdout and stderr pipe pumps observe this cell's fence!
                     w.sync.waitDrained(self.io);
@@ -847,6 +986,22 @@ pub const WorkerSupervisor = struct {
                         .ok => return .{ .ok = .{ .run_ns = run_ns } },
                         .zig_error => {
                             const err_name = if (msg.len > 0) msg else "Error";
+                            if (std.mem.eql(u8, err_name, "StaleVariable")) {
+                                const diag = try makeErrorDiag(
+                                    self.gpa,
+                                    "StaleVariableError",
+                                    "Stale variable: its type layout changed after a redefinition. Re-initialize it with 'var <name> = ...'.",
+                                );
+                                return .{ .err = diag };
+                            }
+                            if (std.mem.eql(u8, err_name, "MissingVariable")) {
+                                const diag = try makeErrorDiag(
+                                    self.gpa,
+                                    "StaleVariableError",
+                                    "Variable value was lost (e.g. after a worker crash or reset). Re-initialize it with 'var <name> = ...'.",
+                                );
+                                return .{ .err = diag };
+                            }
                             const diag = try makeErrorDiag(self.gpa, "ZigError", err_name);
                             return .{ .err = diag };
                         },
@@ -1027,16 +1182,26 @@ fn emitChunk(
         return;
     }
 
-    const needs_remap = (session_dir_path.len > 0 and std.mem.indexOf(u8, chunk, session_dir_path) != null) or
-        (header_lines > 0 and std.mem.indexOf(u8, chunk, "cell.zig:") != null);
+    sync.mutex.lockUncancelable(io);
+    var skip_internal = sync.stderr_skip_internal;
+    sync.mutex.unlock(io);
+
+    const needs_remap = skip_internal or
+        (session_dir_path.len > 0 and std.mem.indexOf(u8, chunk, session_dir_path) != null) or
+        (header_lines > 0 and std.mem.indexOf(u8, chunk, "cell.zig:") != null) or
+        std.mem.indexOf(u8, chunk, "Unwind error at address") != null or
+        isInternalTraceFrame(chunk);
 
     if (needs_remap) {
-        if (remapChunk(gpa, chunk, session_dir_path, cell_src_path, header_lines)) |mapped| {
+        if (remapChunk(gpa, chunk, session_dir_path, cell_src_path, header_lines, &skip_internal)) |mapped| {
             defer gpa.free(mapped);
-            if (sink) |s| s.emit("stderr", mapped);
             sync.mutex.lockUncancelable(io);
+            sync.stderr_skip_internal = skip_internal;
             appendRollingTail(gpa, &sync.stderr_tail, mapped, 16 * 1024);
             sync.mutex.unlock(io);
+            if (mapped.len > 0) {
+                if (sink) |s| s.emit("stderr", mapped);
+            }
             return;
         } else |_| {}
     }
@@ -1047,12 +1212,25 @@ fn emitChunk(
     sync.mutex.unlock(io);
 }
 
+fn isInternalTraceFrame(line: []const u8) bool {
+    return std.mem.indexOf(u8, line, "session.zig:") != null or
+        std.mem.indexOf(u8, line, "in invokeEntry") != null or
+        std.mem.indexOf(u8, line, "in zk_run") != null or
+        std.mem.indexOf(u8, line, "in runWorkerMain") != null or
+        std.mem.indexOf(u8, line, "zigkernel/src/worker.zig:") != null or
+        std.mem.indexOf(u8, line, "zigkernel/src/main.zig:") != null or
+        std.mem.indexOf(u8, line, "/std/start.zig:") != null or
+        std.mem.indexOf(u8, line, "libc.so.") != null or
+        std.mem.indexOf(u8, line, "in _start (") != null;
+}
+
 fn remapChunk(
     gpa: std.mem.Allocator,
     chunk: []const u8,
     session_dir_path: []const u8,
     cell_src_path: []const u8,
     header_lines: usize,
+    skip_internal_tail: *bool,
 ) ![]u8 {
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -1063,11 +1241,33 @@ fn remapChunk(
         null;
     defer if (dir_prefix) |dp| gpa.free(dp);
 
+    const ends_with_nl = chunk.len > 0 and chunk[chunk.len - 1] == '\n';
+    var wrote_any = false;
+
     var it = std.mem.splitScalar(u8, chunk, '\n');
-    var first = true;
     while (it.next()) |line| {
-        if (!first) try out.writer.writeByte('\n');
-        first = false;
+        if (std.mem.startsWith(u8, line, "Unwind error at address ")) {
+            continue;
+        }
+        if (isInternalTraceFrame(line)) {
+            skip_internal_tail.* = true;
+            continue;
+        }
+        if (skip_internal_tail.*) {
+            if (std.mem.indexOf(u8, line, "cell.zig:") != null or
+                std.mem.indexOf(u8, line, "prelude.zig:") != null or
+                std.mem.startsWith(u8, line, "error: ") or
+                std.mem.indexOf(u8, line, "panic: ") != null)
+            {
+                skip_internal_tail.* = false;
+            } else {
+                continue;
+            }
+        }
+
+        if (wrote_any) try out.writer.writeByte('\n');
+        wrote_any = true;
+
         const mapped = try wrapper.remapLine(gpa, line, cell_src_path, header_lines);
         defer gpa.free(mapped);
         if (dir_prefix) |dp| {
@@ -1079,6 +1279,12 @@ fn remapChunk(
             try out.writer.writeAll(mapped[pos..]);
         } else {
             try out.writer.writeAll(mapped);
+        }
+    }
+    if (wrote_any and ends_with_nl) {
+        const cur = out.written();
+        if (cur.len == 0 or cur[cur.len - 1] != '\n') {
+            try out.writer.writeByte('\n');
         }
     }
     return out.toOwnedSlice();

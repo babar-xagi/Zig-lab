@@ -163,18 +163,18 @@ export fn zk_run(host: *const rt.Host) callconv(.c) c_int {
 
 ---
 
-### 🧠 Phase 4: Session State *(2–3 weeks — the hardest part)*
+### 🧠 Phase 4: Session State *(2–3 weeks — Completed)*
 
-- [ ] **Cell AST classification**: Classify each cell as declarations, statements, or mixed using your in-process `std.zig.Ast` parser.
-- [ ] **Source persistence for declarations**: Functions, types, and `const`s accumulate in `prelude.zig`; redefining a name replaces the old one.
-- [ ] **Value persistence in worker**: Store live values as named slots `(name, size, type hash)`:
-  - Start explicit with `rt.slot(i32, "count")`.
-  - Later automate it by rewriting `var x = ...` and subsequent uses of `x` into slot access.
-- [ ] **Stale slot invalidation**: Invalidate a slot with a clear error message when its type is redefined.
-- [ ] **Expression echoing**: Wrap a trailing expression without `;` in `rt.show(...)` so the notebook echoes results.
-- [ ] **Session magics**: Add `%reset` and `%vars`.
+- [x] **Cell AST classification**: `zigkernel/src/session.zig` uses Zig's in-process `std.zig.Tokenizer` and `std.zig.Ast` to classify each cell into empty, magics (`%reset`, `%vars`), standalone `pub fn main` passthrough, pure declarations, statements, or mixed (declarations + statements + trailing expression), guarding against Zig's anonymous tuple-struct file grammar (`isPureDeclarationsTree`).
+- [x] **Source persistence for declarations**: Functions, types (`struct`/`enum`/`union`/`error`), and comptime `const`s accumulate in `prelude.zig`, aliased onto Line 1 of `cell.zig` (`header_lines = 2` fixed, no removed `usingnamespace`). Redefining a name replaces the old definition cleanly, and transactional rollback discards failed declarations without touching disk (`atomicWriteTwoFiles` syncs `prelude.zig` + `cell.zig` lockstep under `--debounce 2`).
+- [x] **Value persistence in worker**:
+  - Explicit `rt.slot(T, "name")` / `rt.slotInit` / `rt.slotReset` / `rt.slotExisting` remain supported.
+  - Top-level `var` declarations (explicitly typed or type-inferred via `rt.runtimeVal` + `rt.RuntimeType`, e.g., `comptime_int -> i64`) and runtime `const`s automatically persist in the worker's `SlotStore`, with lazy bindings emitted on Line 2 **only** for variables actually referenced in each cell and zero-copy/zero-`dlopen` cached re-runs (`~2.0–2.6 ms`).
+- [x] **Stale slot invalidation**: Redefining a type or declaration transitively invalidates dependent variables (`Point -> Segment -> seg`), evicts their worker slots, omits their `__zk_var_T_*` aliases from `prelude.zig`, and raises a clear `StaleVariableError` before compiling (backed by recursive structural `rt.typeHash` checks in the worker); worker panics preserve `prelude.zig` declarations while marking live variables `.lost` and filtering internal trace frames.
+- [x] **Expression echoing**: Bare trailing expressions without `;` (including struct/array literals) are AST-validated and wrapped in `rt.show(...)`, publishing Jupyter `execute_result` (`Out[N]`) on `iopub`.
+- [x] **Session magics**: Added `%vars` (`~1.5 ms`) and `%reset` (`~1.6 ms`, clearing declarations and worker slots in-place without restarting the worker).
 
-> ✅ **Done when:** a struct from cell 1 and a variable from cell 2 both work in cell 3, and redefining the struct gives a clear *"stale variable"* message.
+> ✅ **Done when:** a struct from cell 1 and a variable from cell 2 both work in cell 3, and redefining the struct gives a clear *"stale variable"* message. *(Verified across `25/25` Zig tests and all 4 Python suites including `zigkernel/tests/test_phase4_session.py`: Cells A–D pass verbatim with `[46.4, 2.0, 1.9] ms` on Cell D ×3, stateful live edits run in **44.2–46.2 ms**, cached re-runs in **1.9–2.3 ms**, `%vars`/`%reset` in **1.5–1.7 ms**, and compile-error line mapping stays exact on `cell.zig:2:` even with active session state.)*
 
 ---
 

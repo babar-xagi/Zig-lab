@@ -6,11 +6,24 @@
 
 const std = @import("std");
 
-pub const abi_version: u32 = 1;
+pub const abi_version: u32 = 2;
 
 pub const StreamKind = enum(u8) {
     stdout = 0,
     stderr = 1,
+};
+
+pub const SlotMode = enum(u8) {
+    get_or_create = 0,
+    reset = 1,
+    get_existing = 2,
+};
+
+pub const SlotStatus = enum(u8) {
+    existing = 0,
+    created = 1,
+    missing = 2,
+    type_mismatch = 3,
 };
 
 /// Strict C-ABI callback table passed from `zigkernel --worker` into `libsession.so`'s `zk_run`.
@@ -30,6 +43,11 @@ pub const Host = extern struct {
         data_ptr: [*]const u8,
         data_len: usize,
     ) callconv(.c) void,
+    show_result: *const fn (
+        ctx: ?*anyopaque,
+        ptr: [*]const u8,
+        len: usize,
+    ) callconv(.c) void,
     report_error: *const fn (
         ctx: ?*anyopaque,
         ptr: [*]const u8,
@@ -42,7 +60,8 @@ pub const Host = extern struct {
         size: usize,
         alignment: usize,
         type_hash: u64,
-        created_out: *u8,
+        mode: u8,
+        status_out: *u8,
     ) callconv(.c) ?*anyopaque,
     argc: usize = 0,
     argv: ?[*]const [*:0]const u8 = null,
@@ -141,6 +160,71 @@ pub fn display(mime: []const u8, data: []const u8) void {
     h.display_data(h.ctx, mime.ptr, mime.len, data.ptr, data.len);
 }
 
+/// Emit raw `text/plain` as a Jupyter `execute_result` (`Out[N]: ...`).
+pub fn showText(text: []const u8) void {
+    flush();
+    const h = host orelse return;
+    h.show_result(h.ctx, text.ptr, text.len);
+}
+
+/// Format and emit any Zig expression value as a Jupyter `execute_result` (`Out[N]: ...`).
+/// `void` values are silently ignored.
+pub fn show(value: anytype) void {
+    const T = @TypeOf(value);
+    if (T == void) return;
+
+    var stack_buf: [2048]u8 = undefined;
+    if (formatValueBuf(&stack_buf, value)) |text| {
+        showText(text);
+        return;
+    } else |_| {}
+
+    const alloc = std.heap.page_allocator;
+    const heap_text = formatValueAlloc(alloc, value) catch return;
+    defer alloc.free(heap_text);
+    showText(heap_text);
+}
+
+fn isStringType(comptime T: type) bool {
+    const info = @typeInfo(T);
+    if (info != .pointer) return false;
+    const ptr = info.pointer;
+    if (ptr.size == .slice and ptr.child == u8) return true;
+    if (ptr.size == .one) {
+        const child_info = @typeInfo(ptr.child);
+        if (child_info == .array and child_info.array.child == u8) return true;
+    }
+    return false;
+}
+
+fn formatValueBuf(buf: []u8, value: anytype) ![]const u8 {
+    const T = @TypeOf(value);
+    if (comptime isStringType(T)) {
+        const slice: []const u8 = value;
+        return std.fmt.bufPrint(buf, "\"{s}\"", .{slice});
+    }
+    return switch (@typeInfo(T)) {
+        .int, .comptime_int, .float, .comptime_float => std.fmt.bufPrint(buf, "{d}", .{value}),
+        .bool => std.fmt.bufPrint(buf, "{}", .{value}),
+        .@"enum" => std.fmt.bufPrint(buf, ".{s}", .{@tagName(value)}),
+        else => std.fmt.bufPrint(buf, "{any}", .{value}),
+    };
+}
+
+fn formatValueAlloc(alloc: std.mem.Allocator, value: anytype) ![]u8 {
+    const T = @TypeOf(value);
+    if (comptime isStringType(T)) {
+        const slice: []const u8 = value;
+        return std.fmt.allocPrint(alloc, "\"{s}\"", .{slice});
+    }
+    return switch (@typeInfo(T)) {
+        .int, .comptime_int, .float, .comptime_float => std.fmt.allocPrint(alloc, "{d}", .{value}),
+        .bool => std.fmt.allocPrint(alloc, "{}", .{value}),
+        .@"enum" => std.fmt.allocPrint(alloc, ".{s}", .{@tagName(value)}),
+        else => std.fmt.allocPrint(alloc, "{any}", .{value}),
+    };
+}
+
 /// Report a returned Zig error name back to the worker supervisor.
 pub fn reportError(err_name: []const u8) void {
     flush();
@@ -148,24 +232,121 @@ pub fn reportError(err_name: []const u8) void {
     h.report_error(h.ctx, err_name.ptr, err_name.len);
 }
 
-/// Compute a stable comptime structural fingerprint for a Zig type (used for persistent worker slots).
-pub fn typeHash(comptime T: type) u64 {
-    var h: u64 = 0xcbf29ce484222325;
+/// Map comptime-only numeric types (`comptime_int`, `comptime_float`) to concrete runtime storage types.
+pub fn RuntimeType(comptime T: type) type {
+    return switch (T) {
+        comptime_int => i64,
+        comptime_float => f64,
+        else => T,
+    };
+}
+
+/// Never-executed runtime value placeholder used solely inside `@TypeOf(...)` for type inference
+/// in `prelude.zig` without triggering comptime evaluation of `undefined`.
+pub fn runtimeVal(comptime T: type) T {
+    unreachable;
+}
+
+fn fnvMixBytes(h_in: u64, bytes: []const u8) u64 {
+    var h = h_in;
     const prime: u64 = 0x100000001b3;
-    for (@typeName(T)) |b| {
+    for (bytes) |b| {
         h ^= b;
         h *%= prime;
     }
-    h ^= @as(u64, @sizeOf(T));
-    h *%= prime;
-    h ^= @as(u64, @alignOf(T));
-    h *%= prime;
     return h;
+}
+
+fn fnvMixU64(h_in: u64, val: u64) u64 {
+    const prime: u64 = 0x100000001b3;
+    return (h_in ^ val) *% prime;
+}
+
+fn typeHashRec(comptime T: type, comptime depth: usize, h_in: u64) u64 {
+    var h = fnvMixBytes(h_in, @typeName(T));
+    const info = @typeInfo(T);
+    h = fnvMixU64(h, @intFromEnum(info));
+
+    if (depth == 0) return h;
+
+    switch (info) {
+        .int => |i| {
+            h = fnvMixU64(h, @intFromEnum(i.signedness));
+            h = fnvMixU64(h, i.bits);
+        },
+        .float => |f| {
+            h = fnvMixU64(h, f.bits);
+        },
+        .array => |a| {
+            h = fnvMixU64(h, a.len);
+            h = typeHashRec(a.child, depth - 1, h);
+        },
+        .vector => |v| {
+            h = fnvMixU64(h, v.len);
+            h = typeHashRec(v.child, depth - 1, h);
+        },
+        .optional => |o| {
+            h = typeHashRec(o.child, depth - 1, h);
+        },
+        .pointer => |p| {
+            h = fnvMixU64(h, @intFromEnum(p.size));
+            h = fnvMixU64(h, @intFromBool(p.attrs.@"const"));
+            h = fnvMixU64(h, @intFromBool(p.attrs.@"volatile"));
+            h = fnvMixU64(h, p.attrs.@"align" orelse 0);
+            h = typeHashRec(p.child, depth - 1, h);
+        },
+        .@"struct" => |s| {
+            h = fnvMixU64(h, @sizeOf(T));
+            h = fnvMixU64(h, @alignOf(T));
+            h = fnvMixU64(h, @intFromEnum(s.layout));
+            h = fnvMixU64(h, s.field_names.len);
+            inline for (s.field_names, s.field_types) |fname, FType| {
+                h = fnvMixBytes(h, fname);
+                h = fnvMixU64(h, @offsetOf(T, fname));
+                h = typeHashRec(FType, depth - 1, h);
+            }
+        },
+        .@"union" => |u| {
+            h = fnvMixU64(h, @sizeOf(T));
+            h = fnvMixU64(h, @alignOf(T));
+            h = fnvMixU64(h, @intFromEnum(u.layout));
+            h = fnvMixU64(h, u.field_names.len);
+            if (u.tag_type) |tt| {
+                h = typeHashRec(tt, depth - 1, h);
+            }
+            inline for (u.field_names, u.field_types) |fname, FType| {
+                h = fnvMixBytes(h, fname);
+                h = typeHashRec(FType, depth - 1, h);
+            }
+        },
+        .@"enum" => |e| {
+            h = typeHashRec(e.tag_type, depth - 1, h);
+            h = fnvMixU64(h, e.field_names.len);
+            inline for (e.field_names, e.field_values) |fname, fval| {
+                h = fnvMixBytes(h, fname);
+                h = fnvMixU64(h, @as(u64, @bitCast(@as(i64, @intCast(fval)))));
+            }
+        },
+        .error_union => |eu| {
+            h = typeHashRec(eu.payload, depth - 1, h);
+            h = typeHashRec(eu.error_set, depth - 1, h);
+        },
+        else => {},
+    }
+    return h;
+}
+
+/// Compute a deep comptime structural fingerprint for any Zig type (detects field additions,
+/// renames, reorders, and type changes even when `@sizeOf(T)` and `@typeName(T)` stay equal).
+pub fn typeHash(comptime T: type) u64 {
+    return comptime typeHashRec(T, 6, 0xcbf29ce484222325);
 }
 
 pub const SlotError = error{
     NoHost,
     SlotTypeMismatch,
+    StaleVariable,
+    MissingVariable,
 };
 
 pub fn SlotHandle(comptime T: type) type {
@@ -179,7 +360,7 @@ pub fn SlotHandle(comptime T: type) type {
 /// Returns `error.SlotTypeMismatch` if an existing slot has a different size, alignment, or type hash.
 pub fn slot(comptime T: type, name: []const u8) SlotError!SlotHandle(T) {
     const h = host orelse return error.NoHost;
-    var created: u8 = 0;
+    var status_raw: u8 = 0;
     const raw = h.get_slot(
         h.ctx,
         name.ptr,
@@ -187,11 +368,12 @@ pub fn slot(comptime T: type, name: []const u8) SlotError!SlotHandle(T) {
         @max(@sizeOf(T), 1),
         @max(@alignOf(T), 1),
         typeHash(T),
-        &created,
+        @intFromEnum(SlotMode.get_or_create),
+        &status_raw,
     ) orelse return error.SlotTypeMismatch;
     return .{
         .ptr = @ptrCast(@alignCast(raw)),
-        .created = created != 0,
+        .created = status_raw == @intFromEnum(SlotStatus.created),
     };
 }
 
@@ -204,14 +386,69 @@ pub fn slotInit(comptime T: type, name: []const u8, default_value: T) SlotError!
     return handle.ptr;
 }
 
+/// Create or overwrite a persistent worker slot with a new value & type (used by automatic `var x = ...`).
+pub fn slotReset(comptime T: type, name: []const u8, value: T) SlotError!*T {
+    const h = host orelse return error.NoHost;
+    var status_raw: u8 = 0;
+    const raw = h.get_slot(
+        h.ctx,
+        name.ptr,
+        name.len,
+        @max(@sizeOf(T), 1),
+        @max(@alignOf(T), 1),
+        typeHash(T),
+        @intFromEnum(SlotMode.reset),
+        &status_raw,
+    ) orelse return error.NoHost;
+    const ptr: *T = @ptrCast(@alignCast(raw));
+    ptr.* = value;
+    return ptr;
+}
+
+/// Look up an existing persistent worker slot without creating it (used by automatic persisted var loads).
+pub fn slotExisting(comptime T: type, name: []const u8) SlotError!*T {
+    const h = host orelse return error.NoHost;
+    var status_raw: u8 = 0;
+    const raw = h.get_slot(
+        h.ctx,
+        name.ptr,
+        name.len,
+        @max(@sizeOf(T), 1),
+        @max(@alignOf(T), 1),
+        typeHash(T),
+        @intFromEnum(SlotMode.get_existing),
+        &status_raw,
+    ) orelse {
+        if (status_raw == @intFromEnum(SlotStatus.type_mismatch)) {
+            return error.StaleVariable;
+        }
+        return error.MissingVariable;
+    };
+    return @ptrCast(@alignCast(raw));
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
 
-test "kernel_rt buffers stdout, flushes on newline and endCell, and handles slots" {
+test "structural typeHash distinguishes same-size structs with changed fields" {
+    const A = struct { x: f32, y: f32 };
+    const B = struct { x: i32, y: i32 };
+    const C = struct { a: f32, b: f32 };
+    const D = struct { x: f32, y: f32, z: f32 };
+
+    try std.testing.expect(typeHash(A) != typeHash(B));
+    try std.testing.expect(typeHash(A) != typeHash(C));
+    try std.testing.expect(typeHash(A) != typeHash(D));
+    try std.testing.expect(typeHash(B) != typeHash(C));
+}
+
+test "kernel_rt buffers stdout, formats show(), and handles slot modes" {
     const MockHost = struct {
         out: [256]u8 = undefined,
         out_len: usize = 0,
+        shown: [256]u8 = undefined,
+        shown_len: usize = 0,
         err_name: [64]u8 = undefined,
         err_len: usize = 0,
         slot_storage: i64 align(@alignOf(i64)) = 0,
@@ -227,6 +464,12 @@ test "kernel_rt buffers stdout, flushes on newline and endCell, and handles slot
 
         fn onDisplay(_: ?*anyopaque, _: [*]const u8, _: usize, _: [*]const u8, _: usize) callconv(.c) void {}
 
+        fn onShow(ctx: ?*anyopaque, ptr: [*]const u8, len: usize) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.shown[0..len], ptr[0..len]);
+            self.shown_len = len;
+        }
+
         fn onError(ctx: ?*anyopaque, ptr: [*]const u8, len: usize) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             @memcpy(self.err_name[0..len], ptr[0..len]);
@@ -240,18 +483,35 @@ test "kernel_rt buffers stdout, flushes on newline and endCell, and handles slot
             size: usize,
             _: usize,
             th: u64,
-            created_out: *u8,
+            mode: u8,
+            status_out: *u8,
         ) callconv(.c) ?*anyopaque {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (size > @sizeOf(i64)) return null;
-            if (!self.slot_exists) {
+            if (size > @sizeOf(i64)) {
+                status_out.* = @intFromEnum(SlotStatus.type_mismatch);
+                return null;
+            }
+            if (mode == @intFromEnum(SlotMode.reset)) {
                 self.slot_exists = true;
                 self.slot_hash = th;
-                created_out.* = 1;
+                status_out.* = @intFromEnum(SlotStatus.created);
                 return @ptrCast(&self.slot_storage);
             }
-            if (self.slot_hash != th) return null;
-            created_out.* = 0;
+            if (!self.slot_exists) {
+                if (mode == @intFromEnum(SlotMode.get_existing)) {
+                    status_out.* = @intFromEnum(SlotStatus.missing);
+                    return null;
+                }
+                self.slot_exists = true;
+                self.slot_hash = th;
+                status_out.* = @intFromEnum(SlotStatus.created);
+                return @ptrCast(&self.slot_storage);
+            }
+            if (self.slot_hash != th) {
+                status_out.* = @intFromEnum(SlotStatus.type_mismatch);
+                return null;
+            }
+            status_out.* = @intFromEnum(SlotStatus.existing);
             return @ptrCast(&self.slot_storage);
         }
     };
@@ -261,19 +521,28 @@ test "kernel_rt buffers stdout, flushes on newline and endCell, and handles slot
         .ctx = &mock,
         .write_stream = MockHost.onStream,
         .display_data = MockHost.onDisplay,
+        .show_result = MockHost.onShow,
         .report_error = MockHost.onError,
         .get_slot = MockHost.onSlot,
     };
 
     beginCell(&h);
     print("val={d}", .{42});
-    // Buffered until newline or endCell
     try std.testing.expectEqual(@as(usize, 0), mock.out_len);
-    const p1 = try slotInit(i64, "counter", 10);
+
+    try std.testing.expectError(error.MissingVariable, slotExisting(i64, "counter"));
+    const p1 = try slotReset(i64, "counter", 10);
     p1.* += 5;
-    const p2 = try slotInit(i64, "counter", 999);
+    const p2 = try slotExisting(i64, "counter");
     try std.testing.expectEqual(@as(i64, 15), p2.*);
-    try std.testing.expectError(error.SlotTypeMismatch, slot(f64, "counter"));
+    try std.testing.expectError(error.StaleVariable, slotExisting(f64, "counter"));
+
+    show(@as(i32, 99));
+    try std.testing.expectEqualStrings("99", mock.shown[0..mock.shown_len]);
+    show("hi");
+    try std.testing.expectEqualStrings("\"hi\"", mock.shown[0..mock.shown_len]);
+    show({}); // void does not overwrite
+
     reportError("Boom");
     endCell();
 

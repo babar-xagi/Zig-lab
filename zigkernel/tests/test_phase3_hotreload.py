@@ -132,7 +132,7 @@ class Phase3HotReloadTests(unittest.TestCase):
             _, ki_hdr, _, ki_cont = parse_jupyter_frames(key, shell.recv_multipart())
             ki_ms = (time.perf_counter() - t_spawn) * 1000.0
             self.assertEqual(ki_hdr["msg_type"], "kernel_info_reply")
-            self.assertEqual(ki_cont["implementation_version"], "0.3.0")
+            self.assertEqual(ki_cont["implementation_version"], "0.4.0")
             self.assertLess(ki_ms, 500.0, f"kernel_info took too long ({ki_ms:.1f} ms)")
             for _ in range(2):
                 iopub.recv_multipart()

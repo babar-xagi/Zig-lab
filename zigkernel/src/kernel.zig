@@ -225,6 +225,17 @@ pub const Kernel = struct {
         try self.publishIopub("display_data", parent_header_json, content_json);
     }
 
+    fn publishExecuteResult(
+        self: *Kernel,
+        parent_header_json: []const u8,
+        exec_count: u64,
+        text_plain: []const u8,
+    ) !void {
+        const content_json = try protocol.buildExecuteResultJson(self.gpa, exec_count, text_plain);
+        defer self.gpa.free(content_json);
+        try self.publishIopub("execute_result", parent_header_json, content_json);
+    }
+
     fn sendRouterReply(
         self: *Kernel,
         socket: *zmq.RouterSocket,
@@ -315,6 +326,8 @@ pub const Kernel = struct {
                 .restart = restart,
             });
             defer self.gpa.free(reply_json);
+            self.restart_requested.store(restart, .release);
+            self.shutdown_requested.store(true, .release);
             try self.sendRouterReply(socket, view.identities, "shutdown_reply", view.header_json, reply_json);
             self.publishStatus("idle", view.header_json) catch {};
             idle_published = true;
@@ -326,6 +339,7 @@ pub const Kernel = struct {
     const IopubStreamCtx = struct {
         kernel: *Kernel,
         parent_header_json: []const u8,
+        exec_count: u64,
     };
 
     fn onStreamChunk(ctx_ptr: *anyopaque, stream_name: []const u8, bytes: []const u8) void {
@@ -336,6 +350,11 @@ pub const Kernel = struct {
     fn onDisplayData(ctx_ptr: *anyopaque, mime: []const u8, data: []const u8) void {
         const ctx: *IopubStreamCtx = @ptrCast(@alignCast(ctx_ptr));
         ctx.kernel.publishDisplayData(ctx.parent_header_json, mime, data) catch {};
+    }
+
+    fn onExecuteResult(ctx_ptr: *anyopaque, text_plain: []const u8) void {
+        const ctx: *IopubStreamCtx = @ptrCast(@alignCast(ctx_ptr));
+        ctx.kernel.publishExecuteResult(ctx.parent_header_json, ctx.exec_count, text_plain) catch {};
     }
 
     fn handleExecute(self: *Kernel, socket: *zmq.RouterSocket, view: protocol.WireMessageView) !void {
@@ -364,6 +383,7 @@ pub const Kernel = struct {
         var stream_ctx: IopubStreamCtx = .{
             .kernel = self,
             .parent_header_json = view.header_json,
+            .exec_count = exec_count,
         };
         const sink: ?executor.StreamSink = if (req.silent) null else .{
             .ctx = &stream_ctx,
@@ -373,8 +393,12 @@ pub const Kernel = struct {
             .ctx = &stream_ctx,
             .on_display = onDisplayData,
         };
+        const result_sink: ?executor.ResultSink = if (req.silent) null else .{
+            .ctx = &stream_ctx,
+            .on_result = onExecuteResult,
+        };
 
-        var outcome = try self.exec.executeCell(req.code, sink, display_sink);
+        var outcome = try self.exec.executeCell(req.code, sink, display_sink, result_sink);
         defer outcome.deinit(self.gpa);
 
         switch (outcome) {
@@ -479,6 +503,7 @@ fn drainIopubUntilIdle(
     stdout_acc: *std.ArrayList(u8),
     stderr_acc: *std.ArrayList(u8),
     error_acc: *std.ArrayList(u8),
+    result_acc: ?*std.ArrayList(u8),
 ) !void {
     while (true) {
         var ev_raw = try iopub.recvMultipart();
@@ -497,6 +522,8 @@ fn drainIopubUntilIdle(
             } else {
                 try stderr_acc.appendSlice(gpa, parsed.value.text);
             }
+        } else if (std.mem.eql(u8, ev.msg_type, "execute_result")) {
+            if (result_acc) |ra| try ra.appendSlice(gpa, ev.content);
         } else if (std.mem.eql(u8, ev.msg_type, "error")) {
             try error_acc.appendSlice(gpa, ev.content);
         } else if (std.mem.eql(u8, ev.msg_type, "status")) {
@@ -505,7 +532,7 @@ fn drainIopubUntilIdle(
     }
 }
 
-test "end-to-end Phase 3 kernel: hot-reload, slots, line mapping, panic & interrupt worker restart" {
+test "end-to-end Phase 4 kernel: hot-reload, session state, expression echo, stale vars, panic & interrupt" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -534,6 +561,7 @@ test "end-to-end Phase 3 kernel: hot-reload, slots, line mapping, panic & interr
     const ports = kernel.boundPorts();
     const run_thread = try std.Thread.spawn(.{}, Kernel.run, .{kernel});
     defer run_thread.join();
+    defer kernel.requestShutdown(false);
 
     // 1. Connect HB, IOPub, Shell, Control
     const hb = try zmq.ClientSocket.connect(gpa, io, "127.0.0.1", ports.hb_port, .req, null);
@@ -587,7 +615,7 @@ test "end-to-end Phase 3 kernel: hot-reload, slots, line mapping, panic & interr
         defer err_buf.deinit(gpa);
         var jerr_buf: std.ArrayList(u8) = .empty;
         defer jerr_buf.deinit(gpa);
-        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf);
+        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf, null);
         try std.testing.expectEqualStrings("slot=12", out_buf.items);
         try std.testing.expectEqualStrings("wrapped = 5\n", err_buf.items);
     }
@@ -618,8 +646,113 @@ test "end-to-end Phase 3 kernel: hot-reload, slots, line mapping, panic & interr
         defer err_buf.deinit(gpa);
         var jerr_buf: std.ArrayList(u8) = .empty;
         defer jerr_buf.deinit(gpa);
-        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf);
+        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf, null);
         try std.testing.expectEqualStrings("slot=15\n", out_buf.items);
+    }
+
+    // 4b. Phase 4 Session State: Cells A->B (declarations), C->D (auto-persisted var), expression echo, stale invalidation, %vars, %reset
+    {
+        const runPhase4Cell = struct {
+            fn call(
+                g: std.mem.Allocator,
+                io_ctx: Io,
+                sh: *zmq.ClientSocket,
+                io_sub: *zmq.ClientSocket,
+                sec: []const u8,
+                code_str: []const u8,
+                out_a: *std.ArrayList(u8),
+                err_a: *std.ArrayList(u8),
+                jerr_a: *std.ArrayList(u8),
+                res_a: *std.ArrayList(u8),
+            ) ![]u8 {
+                out_a.clearRetainingCapacity();
+                err_a.clearRetainingCapacity();
+                jerr_a.clearRetainingCapacity();
+                res_a.clearRetainingCapacity();
+                const req_json = try protocol.stringifyJson(g, protocol.ExecuteRequest{ .code = code_str });
+                defer g.free(req_json);
+                try sendSignedClientRequest(g, io_ctx, sh, sec, "sess-4", "execute_request", req_json);
+                var rep_raw = try sh.recvMultipart();
+                defer rep_raw.deinit(g);
+                const rep = try verifyClientWireReply(g, &rep_raw, sec);
+                defer g.free(rep.msg_type);
+                try std.testing.expectEqualStrings("execute_reply", rep.msg_type);
+                try drainIopubUntilIdle(g, io_sub, sec, out_a, err_a, jerr_a, res_a);
+                return rep.content;
+            }
+        }.call;
+
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(gpa);
+        var err_buf: std.ArrayList(u8) = .empty;
+        defer err_buf.deinit(gpa);
+        var jerr_buf: std.ArrayList(u8) = .empty;
+        defer jerr_buf.deinit(gpa);
+        var res_buf: std.ArrayList(u8) = .empty;
+        defer res_buf.deinit(gpa);
+
+        // Cell A: struct + fn declaration
+        const rep_a = try runPhase4Cell(
+            gpa,
+            io,
+            shell,
+            iopub,
+            secret,
+            "const Point = struct { x: f32, y: f32 };\nfn dist(p: Point) f32 { return @sqrt(p.x * p.x + p.y * p.y); }",
+            &out_buf,
+            &err_buf,
+            &jerr_buf,
+            &res_buf,
+        );
+        defer gpa.free(rep_a);
+        try std.testing.expect(std.mem.indexOf(u8, rep_a, "\"status\":\"ok\"") != null);
+
+        // Cell B: uses Point & dist + var p + expression echo
+        const rep_b = try runPhase4Cell(
+            gpa,
+            io,
+            shell,
+            iopub,
+            secret,
+            "var p = Point{ .x = 3, .y = 4 };\ndist(p)",
+            &out_buf,
+            &err_buf,
+            &jerr_buf,
+            &res_buf,
+        );
+        defer gpa.free(rep_b);
+        try std.testing.expect(std.mem.indexOf(u8, rep_b, "\"status\":\"ok\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res_buf.items, "\"text/plain\":\"5\"") != null);
+
+        // Redefine Point -> marks p stale -> p.x yields StaleVariableError!
+        const rep_redef = try runPhase4Cell(
+            gpa,
+            io,
+            shell,
+            iopub,
+            secret,
+            "const Point = struct { x: f32, y: f32, z: f32 };",
+            &out_buf,
+            &err_buf,
+            &jerr_buf,
+            &res_buf,
+        );
+        defer gpa.free(rep_redef);
+        try std.testing.expect(std.mem.indexOf(u8, rep_redef, "\"status\":\"ok\"") != null);
+
+        const rep_stale = try runPhase4Cell(gpa, io, shell, iopub, secret, "p.x", &out_buf, &err_buf, &jerr_buf, &res_buf);
+        defer gpa.free(rep_stale);
+        try std.testing.expect(std.mem.indexOf(u8, rep_stale, "\"ename\":\"StaleVariableError\"") != null);
+
+        // %vars lists Point + stale p; %reset clears everything cleanly!
+        const rep_vars = try runPhase4Cell(gpa, io, shell, iopub, secret, "%vars", &out_buf, &err_buf, &jerr_buf, &res_buf);
+        defer gpa.free(rep_vars);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "Point") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "[stale:") != null);
+
+        const rep_reset = try runPhase4Cell(gpa, io, shell, iopub, secret, "%reset", &out_buf, &err_buf, &jerr_buf, &res_buf);
+        defer gpa.free(rep_reset);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "Session reset") != null);
     }
 
     // 5. Execute wrapped compile error on user line 2 -> verifies exact `cell.zig:2:` line mapping
@@ -646,7 +779,7 @@ test "end-to-end Phase 3 kernel: hot-reload, slots, line mapping, panic & interr
         defer err_buf.deinit(gpa);
         var jerr_buf: std.ArrayList(u8) = .empty;
         defer jerr_buf.deinit(gpa);
-        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf);
+        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf, null);
         try std.testing.expect(std.mem.indexOf(u8, jerr_buf.items, "cell.zig:2:") != null);
     }
 
@@ -677,7 +810,7 @@ test "end-to-end Phase 3 kernel: hot-reload, slots, line mapping, panic & interr
         defer err_buf.deinit(gpa);
         var jerr_buf: std.ArrayList(u8) = .empty;
         defer jerr_buf.deinit(gpa);
-        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf);
+        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf, null);
         try std.testing.expect(kernel.exec.workerRestarts() >= 1);
 
         // Next cell runs cleanly in the restarted worker!
@@ -696,7 +829,7 @@ test "end-to-end Phase 3 kernel: hot-reload, slots, line mapping, panic & interr
         out_buf.clearRetainingCapacity();
         err_buf.clearRetainingCapacity();
         jerr_buf.clearRetainingCapacity();
-        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf);
+        try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf, null);
         try std.testing.expectEqualStrings("after-panic-ok\n", out_buf.items);
     }
 

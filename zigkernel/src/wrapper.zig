@@ -119,6 +119,24 @@ fn scanTokens(source_z: [:0]const u8) LexicalScan {
     return scan;
 }
 
+fn isPureDeclarationsTree(tree: *const std.zig.Ast) bool {
+    const decls = tree.rootDecls();
+    if (decls.len == 0) return false;
+    for (decls) |node| {
+        switch (tree.nodeTag(node)) {
+            .fn_decl,
+            .simple_var_decl,
+            .global_var_decl,
+            .aligned_var_decl,
+            .local_var_decl,
+            .test_decl,
+            => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
 /// Wrap a Jupyter cell into a standalone compilable Zig program with a fixed header line offset.
 ///
 /// Rules:
@@ -156,7 +174,7 @@ pub fn wrapCellForMode(gpa: std.mem.Allocator, code: []const u8, include_rt: boo
     if (!scan.has_invalid_token and !scan.unbalanced_close and scan.brace_depth == 0) {
         var tree = try std.zig.Ast.parse(gpa, code_z, .{});
         defer tree.deinit(gpa);
-        if (tree.errors.len == 0) {
+        if (tree.errors.len == 0 and isPureDeclarationsTree(&tree)) {
             const sep = if (code.len > 0 and code[code.len - 1] == '\n') "" else "\n";
             const src = try std.fmt.allocPrint(gpa, "{s}{s}pub fn main() void {{}}\n", .{ code, sep });
             return .{
@@ -198,6 +216,15 @@ pub fn wrapCellForMode(gpa: std.mem.Allocator, code: []const u8, include_rt: boo
 
 /// Determine Jupyter `is_complete_request` status using `std.zig.Tokenizer` and `std.zig.Ast`.
 pub fn classifyCompletenessAst(gpa: std.mem.Allocator, code: []const u8) !CompletenessResult {
+    // Magics (`%vars`, `%reset`) are complete even with leading/trailing `//` comment lines.
+    var line_it = std.mem.splitScalar(u8, code, '\n');
+    while (line_it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
+        if (line[0] == '%') return .{ .status = "complete", .indent = "" };
+        break;
+    }
+
     const code_z = try gpa.dupeSentinel(u8, code, 0);
     defer gpa.free(code_z);
 
@@ -216,7 +243,7 @@ pub fn classifyCompletenessAst(gpa: std.mem.Allocator, code: []const u8) !Comple
     {
         var tree = try std.zig.Ast.parse(gpa, code_z, .{});
         defer tree.deinit(gpa);
-        if (tree.errors.len == 0) {
+        if (tree.errors.len == 0 and isPureDeclarationsTree(&tree)) {
             return .{ .status = "complete", .indent = "" };
         }
         if (scan.has_pub_main) {
@@ -243,6 +270,21 @@ pub fn classifyCompletenessAst(gpa: std.mem.Allocator, code: []const u8) !Comple
 
     if (wrapped_tree.errors.len == 0) {
         return .{ .status = "complete", .indent = "" };
+    }
+
+    // Also accept a complete bare expression without `;` (Phase 4 expression echoing, e.g. `2 + 3`, `dist(p)`).
+    if (scan.last_non_eof_tag != .semicolon and scan.last_non_eof_tag != .equal) {
+        const expr_z = try gpa.printSentinel(
+            "pub fn main() !void {{\n_ = (\n{s}\n);\n}}\n",
+            .{code},
+            0,
+        );
+        defer gpa.free(expr_z);
+        var expr_tree = try std.zig.Ast.parse(gpa, expr_z, .{});
+        defer expr_tree.deinit(gpa);
+        if (expr_tree.errors.len == 0) {
+            return .{ .status = "complete", .indent = "" };
+        }
     }
 
     // If the parser ran into our synthetic closing '}' (second-to-last token before EOF),
@@ -324,7 +366,16 @@ pub fn remapLine(
         }
     }
 
-    return out.toOwnedSlice();
+    const remapped = try out.toOwnedSlice();
+    if (std.fs.path.dirname(cell_file_path)) |dir| {
+        const prelude_full = try std.fmt.allocPrint(gpa, "{s}/prelude.zig", .{dir});
+        defer gpa.free(prelude_full);
+        if (std.mem.indexOf(u8, remapped, prelude_full) != null) {
+            defer gpa.free(remapped);
+            return std.mem.replaceOwned(u8, gpa, remapped, prelude_full, "prelude.zig");
+        }
+    }
+    return remapped;
 }
 
 /// Convert raw `zig build-exe` compiler stderr into clean, line-mapped Jupyter `error` fields.
@@ -364,9 +415,17 @@ pub fn remapCompileDiagnostics(
             skipping_start_ref_trace = true;
             continue;
         }
+        if (seen_user_error and (std.mem.indexOf(u8, trimmed_cr, "session.zig:") != null or
+            std.mem.indexOf(u8, trimmed_cr, "start.zig:") != null or
+            std.mem.indexOf(u8, trimmed_cr, "reference(s) hidden") != null))
+        {
+            continue;
+        }
 
         const mapped = try remapLine(gpa, trimmed_cr, cell_file_path, header_lines);
-        if (std.mem.indexOf(u8, mapped, "cell.zig:") != null and std.mem.indexOf(u8, mapped, ": error:") != null) {
+        if ((std.mem.indexOf(u8, mapped, "cell.zig:") != null or std.mem.indexOf(u8, mapped, "prelude.zig:") != null) and
+            std.mem.indexOf(u8, mapped, ": error:") != null)
+        {
             seen_user_error = true;
             if (first_error_value == null) {
                 first_error_value = try gpa.dupe(u8, mapped);
