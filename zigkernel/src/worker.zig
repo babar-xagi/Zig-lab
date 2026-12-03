@@ -144,7 +144,7 @@ fn generateTokenHex(io: Io) [32]u8 {
     return std.fmt.bytesToHex(raw, .lower);
 }
 
-fn setTcpNoDelay(handle: std.posix.socket_t) void {
+fn setTcpNoDelay(handle: net.Socket.Handle) void {
     if (builtin.os.tag == .linux or builtin.os.tag.isDarwin()) {
         const one: i32 = 1;
         _ = std.posix.setsockopt(handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
@@ -519,8 +519,15 @@ pub fn runWorkerMain(init: std.process.Init, port: u16, token: []const u8) !void
     defer last_so_path.deinit(gpa);
     var last_zk_run: ?ZkRunFn = null;
 
-    const args_vec = init.minimal.args.vector;
-    const env_slice = init.minimal.environ.block.slice;
+    const posix_argc: usize = if (builtin.os.tag != .windows) init.minimal.args.vector.len else 0;
+    const posix_argv: ?[*]const [*:0]const u8 = if (builtin.os.tag != .windows and init.minimal.args.vector.len > 0)
+        init.minimal.args.vector.ptr
+    else
+        null;
+    const posix_envp: ?[*:null]const ?[*:0]const u8 = if (builtin.os.tag != .windows)
+        init.minimal.environ.block.slice.ptr
+    else
+        null;
 
     var host: kernel_rt.Host = .{
         .abi_version = kernel_rt.abi_version,
@@ -531,9 +538,9 @@ pub fn runWorkerMain(init: std.process.Init, port: u16, token: []const u8) !void
         .report_error = WorkerContext.onReportError,
         .get_slot = WorkerContext.onGetSlot,
         .read_input = WorkerContext.onReadInput,
-        .argc = if (builtin.os.tag != .windows) args_vec.len else 0,
-        .argv = if (builtin.os.tag != .windows and args_vec.len > 0) args_vec.ptr else null,
-        .envp = if (builtin.os.tag != .windows) env_slice.ptr else null,
+        .argc = posix_argc,
+        .argv = posix_argv,
+        .envp = posix_envp,
     };
 
     while (true) {
@@ -575,9 +582,14 @@ pub fn runWorkerMain(init: std.process.Init, port: u16, token: []const u8) !void
                 const zk_run: ZkRunFn = if (last_zk_run != null and std.mem.eql(u8, last_so_path.items, so_path))
                     last_zk_run.?
                 else blk: {
+                    if (comptime builtin.os.tag == .windows) {
+                        flushStdioAndEmitFence(io, fence);
+                        try sendDoneFrame(gpa, stream, io, .load_error, 1, "Hot-reload worker requires POSIX dlopen; use stateless mode on Windows");
+                        continue;
+                    }
                     var lib = std.DynLib.open(so_path) catch |err| {
                         flushStdioAndEmitFence(io, fence);
-                        const dl_err: []const u8 = if (builtin.link_libc)
+                        const dl_err: []const u8 = if (builtin.link_libc and builtin.os.tag != .windows)
                             if (std.mem.span(std.c.dlerror())) |e| e else @errorName(err)
                         else
                             @errorName(err);

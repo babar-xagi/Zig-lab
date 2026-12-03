@@ -201,11 +201,11 @@ export fn zk_run(host: *const rt.Host) callconv(.c) c_int {
 
 ---
 
-### 🚢 Phase 7: Ship and Maintain *(Ongoing)*
+### 🚢 Phase 7: Ship and Maintain *(Completed — `v1.0.0`)*
 
-- [ ] **CI test suite**: Run conformance tests (`jupyter_kernel_test`), golden tests for error-line mapping, crash/restart recovery tests, and performance benchmarks in CI.
-- [ ] **Version pinning**: Pin Zig with a `.zig-version` file and have the kernel refuse unknown versions with a clear message. Keep all compiler-facing code (flags, output parsing) isolated in one module since that breaks most often across Zig releases.
-- [ ] **Distribution**: Release per-OS binaries and document `"needs Zig 0.17.x"`.
+- [x] **CI test suite**: Added [.github/workflows/ci.yml](.github/workflows/ci.yml) running `zig build` (Debug + `ReleaseSafe`), `zig build test` (`31/31` leak-checked tests), Phase 1–5 suites, golden error-line mapping + version-guard + crash/SIGKILL/interrupt recovery ([zigkernel/tests/test_phase7_ship.py](zigkernel/tests/test_phase7_ship.py)), strict CI performance budget gate ([zigkernel/tests/bench_ci.py](zigkernel/tests/bench_ci.py)), upstream `jupyter_kernel_test` conformance under `msgspec_v5` ([zigkernel/tests/test_jupyter_conformance.py](zigkernel/tests/test_jupyter_conformance.py)), and a 4-target cross-compile check (`aarch64-linux-gnu`, `aarch64-macos`, `x86_64-macos`, `x86_64-windows-gnu`).
+- [x] **Version pinning**: Embedded [zigkernel/.zig-version](zigkernel/.zig-version) (`0.17.1`) as the single source of truth; centralized compiler-facing discovery/version checking/invocation in [zigkernel/src/compiler.zig](zigkernel/src/compiler.zig); refuse unsupported Zig versions outside `0.17.x` at startup with a clear actionable error (`--allow-unknown-zig` / `ZIGKERNEL_ALLOW_UNKNOWN_ZIG=1` opt-out); added `--check-zig` / `--doctor` preflight command.
+- [x] **Distribution**: Added [.github/workflows/release.yml](.github/workflows/release.yml) publishing tag-triggered `ReleaseSafe` binaries for `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and `windows-x86_64` with `SHA256SUMS.txt` and `"Needs Zig 0.17.x"` documentation in [doc/user.md](doc/user.md).
 
 ---
 

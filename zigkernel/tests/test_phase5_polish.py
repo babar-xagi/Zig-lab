@@ -184,7 +184,7 @@ class Phase5PolishTests(unittest.TestCase):
             # 1. Verify v0.5.0 kernel metadata & language_info
             rtype, ki, _ = self._shell_rpc(key, shell, iopub, "kernel_info_request", {})
             self.assertEqual(rtype, "kernel_info_reply")
-            self.assertEqual(ki["implementation_version"], "0.5.0")
+            self.assertEqual(ki["implementation_version"], "1.0.0")
             self.assertEqual(ki["language_info"]["file_extension"], ".zig")
             self.assertEqual(ki["language_info"]["mimetype"], "text/x-zig")
             self.assertGreaterEqual(len(ki["help_links"]), 2)

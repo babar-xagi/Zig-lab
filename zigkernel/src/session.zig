@@ -145,6 +145,7 @@ pub const PreparedCell = union(enum) {
         kind: CellKind,
         cell_source: []u8,
         prelude_source: []u8,
+        prelude_spans: []wrapper.PreludeLineSpan = &.{},
         header_lines: usize,
         staged: StagedTransaction,
         want_time: bool = false,
@@ -162,6 +163,7 @@ pub const PreparedCell = union(enum) {
             .compile => |*c| {
                 gpa.free(c.cell_source);
                 gpa.free(c.prelude_source);
+                if (c.prelude_spans.len > 0) gpa.free(c.prelude_spans);
                 c.staged.deinit(gpa);
             },
         }
@@ -419,10 +421,15 @@ pub const SessionState = struct {
         };
         var runtime_inits: std.ArrayList(RuntimeInit) = .empty;
         defer runtime_inits.deinit(gpa);
+        var decl_origins: std.ArrayList(DeclOrigin) = .empty;
+        defer decl_origins.deinit(gpa);
+        var var_origins: std.ArrayList(VarOrigin) = .empty;
+        defer var_origins.deinit(gpa);
 
         const root_decls = tree.rootDecls();
         for (root_decls) |node| {
             const tag = tree.nodeTag(node);
+            const node_cell_line = lineNumberAtOffset(code_z, tree.tokenStart(tree.firstToken(node)));
             switch (tag) {
                 .fn_decl => {
                     var proto_buf: [1]std.zig.Ast.Node.Index = undefined;
@@ -430,12 +437,15 @@ pub const SessionState = struct {
                     const name_tok = proto.name_token orelse continue;
                     const name = tree.tokenSlice(name_tok);
                     const raw_slice = nodeSourceSlice(tree, code_z, node);
+                    const trimmed_raw = std.mem.trim(u8, raw_slice, " \t\r\n");
                     const pub_src = try ensurePubPrefix(gpa, raw_slice);
                     errdefer gpa.free(pub_src);
+                    const added_pub = pub_src.len == trimmed_raw.len + 4 and std.mem.startsWith(u8, pub_src, "pub ");
 
                     const changed = try upsertDecl(gpa, &staged.decls, name, .fn_decl, pub_src);
                     gpa.free(pub_src);
                     try newly_defined_decls.append(gpa, name);
+                    try decl_origins.append(gpa, .{ .name = name, .cell_line = node_cell_line, .added_pub = added_pub });
                     if (changed) try changed_decl_names.append(gpa, name);
                 },
                 .simple_var_decl, .global_var_decl, .aligned_var_decl, .local_var_decl => {
@@ -463,16 +473,20 @@ pub const SessionState = struct {
 
                     if (is_const and !is_runtime_const) {
                         const raw_slice = nodeSourceSliceWithSemi(tree, code_z, node);
+                        const trimmed_raw = std.mem.trim(u8, raw_slice, " \t\r\n");
                         const pub_src = try ensurePubPrefix(gpa, raw_slice);
                         errdefer gpa.free(pub_src);
+                        const added_pub = pub_src.len == trimmed_raw.len + 4 and std.mem.startsWith(u8, pub_src, "pub ");
 
                         const changed = try upsertDecl(gpa, &staged.decls, name, .const_decl, pub_src);
                         gpa.free(pub_src);
                         try newly_defined_decls.append(gpa, name);
+                        try decl_origins.append(gpa, .{ .name = name, .cell_line = node_cell_line, .added_pub = added_pub });
                         if (changed) try changed_decl_names.append(gpa, name);
                     } else {
                         try upsertVar(gpa, &staged.vars, name, is_const, type_slice, init_slice);
                         try newly_defined_vars.append(gpa, name);
+                        try var_origins.append(gpa, .{ .name = name, .cell_line = node_cell_line });
                         try runtime_inits.append(gpa, .{
                             .name = name,
                             .is_const = is_const,
@@ -491,8 +505,13 @@ pub const SessionState = struct {
             try propagateStaleVars(gpa, staged, changed_decl_names.items, newly_defined_vars.items);
         }
 
-        const prelude_source = try renderPrelude(gpa, staged.decls.items, staged.vars.items);
-        errdefer gpa.free(prelude_source);
+        const rendered = try renderPreludeWithSpans(gpa, staged.decls.items, staged.vars.items, decl_origins.items, var_origins.items);
+        const prelude_source = rendered.source;
+        const prelude_spans = rendered.spans;
+        errdefer {
+            gpa.free(prelude_source);
+            if (prelude_spans.len > 0) gpa.free(prelude_spans);
+        }
 
         // Build cell.zig:
         // - For declarations-only with no runtime vars: verify newly defined decls exist & type-check!
@@ -547,6 +566,7 @@ pub const SessionState = struct {
                 .kind = kind,
                 .cell_source = try cell_out.toOwnedSlice(),
                 .prelude_source = prelude_source,
+                .prelude_spans = prelude_spans,
                 .header_lines = wrapper.wrapped_header_lines,
                 .staged = moved_staged,
             },
@@ -607,6 +627,10 @@ pub const SessionState = struct {
         }
 
         // Pass 2: Walk top-level statements/declarations, preserving exact line counts!
+        var decl_origins: std.ArrayList(DeclOrigin) = .empty;
+        defer decl_origins.deinit(gpa);
+        var var_origins: std.ArrayList(VarOrigin) = .empty;
+        defer var_origins.deinit(gpa);
         var cursor: usize = 0;
         var ti: usize = 0;
         var brace_d: i32 = 0;
@@ -639,11 +663,18 @@ pub const SessionState = struct {
                         if (fi + 1 < tokens.items.len and tokens.items[fi + 1].tag == .identifier) {
                             const fn_name = tokenSlice(code_z, tokens.items[fi + 1]);
                             const raw_fn = code[start_off..end_off];
+                            const trimmed_raw = std.mem.trim(u8, raw_fn, " \t\r\n");
                             const pub_src = try ensurePubPrefix(gpa, raw_fn);
                             errdefer gpa.free(pub_src);
+                            const added_pub = pub_src.len == trimmed_raw.len + 4 and std.mem.startsWith(u8, pub_src, "pub ");
                             const changed = try upsertDecl(gpa, &staged.decls, fn_name, .fn_decl, pub_src);
                             gpa.free(pub_src);
                             try newly_defined_decls.append(gpa, fn_name);
+                            try decl_origins.append(gpa, .{
+                                .name = fn_name,
+                                .cell_line = lineNumberAtOffset(code, start_off),
+                                .added_pub = added_pub,
+                            });
                             if (changed) try changed_decl_names.append(gpa, fn_name);
                             has_extracted_decl = true;
                         }
@@ -673,11 +704,19 @@ pub const SessionState = struct {
                             if (start_off > cursor) try body_buf.writer.writeAll(code[cursor..start_off]);
 
                             const cname = tokenSlice(code_z, tokens.items[ci + 1]);
-                            const pub_src = try ensurePubPrefix(gpa, code[start_off..end_off]);
+                            const raw_const = code[start_off..end_off];
+                            const trimmed_raw = std.mem.trim(u8, raw_const, " \t\r\n");
+                            const pub_src = try ensurePubPrefix(gpa, raw_const);
                             errdefer gpa.free(pub_src);
+                            const added_pub = pub_src.len == trimmed_raw.len + 4 and std.mem.startsWith(u8, pub_src, "pub ");
                             const changed = try upsertDecl(gpa, &staged.decls, cname, .const_decl, pub_src);
                             gpa.free(pub_src);
                             try newly_defined_decls.append(gpa, cname);
+                            try decl_origins.append(gpa, .{
+                                .name = cname,
+                                .cell_line = lineNumberAtOffset(code, start_off),
+                                .added_pub = added_pub,
+                            });
                             if (changed) try changed_decl_names.append(gpa, cname);
                             has_extracted_decl = true;
 
@@ -700,6 +739,10 @@ pub const SessionState = struct {
                             if (start_off > cursor) try body_buf.writer.writeAll(code[cursor..start_off]);
 
                             try upsertVar(gpa, &staged.vars, vname, false, vp.type_slice, vp.init_slice);
+                            try var_origins.append(gpa, .{
+                                .name = vname,
+                                .cell_line = lineNumberAtOffset(code, start_off),
+                            });
 
                             // Keep exact same line count: emit `var name: __zk_p.__zk_var_T_name = <init>; const __zk_slot_...`
                             try body_buf.writer.print(
@@ -740,8 +783,13 @@ pub const SessionState = struct {
             try propagateStaleVars(gpa, staged, changed_decl_names.items, newly_defined_vars.items);
         }
 
-        const prelude_source = try renderPrelude(gpa, staged.decls.items, staged.vars.items);
-        errdefer gpa.free(prelude_source);
+        const rendered = try renderPreludeWithSpans(gpa, staged.decls.items, staged.vars.items, decl_origins.items, var_origins.items);
+        const prelude_source = rendered.source;
+        const prelude_spans = rendered.spans;
+        errdefer {
+            gpa.free(prelude_source);
+            if (prelude_spans.len > 0) gpa.free(prelude_spans);
+        }
 
         // Assemble cell.zig with FIXED 2-line header (`header_lines = 2`)!
         var cell_out: Io.Writer.Allocating = .init(gpa);
@@ -786,6 +834,7 @@ pub const SessionState = struct {
                 .kind = if (has_extracted_decl) .mixed else .statements,
                 .cell_source = try cell_out.toOwnedSlice(),
                 .prelude_source = prelude_source,
+                .prelude_spans = prelude_spans,
                 .header_lines = wrapper.wrapped_header_lines,
                 .staged = moved_staged,
             },
@@ -1569,19 +1618,90 @@ fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
+const DeclOrigin = struct {
+    name: []const u8,
+    cell_line: usize,
+    added_pub: bool,
+};
+
+const VarOrigin = struct {
+    name: []const u8,
+    cell_line: usize,
+};
+
+const RenderedPrelude = struct {
+    source: []u8,
+    spans: []wrapper.PreludeLineSpan,
+};
+
+fn lineNumberAtOffset(src: []const u8, byte_off: usize) usize {
+    const limit = @min(byte_off, src.len);
+    var line: usize = 1;
+    for (src[0..limit]) |ch| {
+        if (ch == '\n') line += 1;
+    }
+    return line;
+}
+
+fn countNewlines(slice: []const u8) usize {
+    var n: usize = 0;
+    for (slice) |ch| {
+        if (ch == '\n') n += 1;
+    }
+    return n;
+}
+
 fn renderPrelude(gpa: std.mem.Allocator, decls: []const DeclEntry, vars: []const VarEntry) ![]u8 {
+    const r = try renderPreludeWithSpans(gpa, decls, vars, &.{}, &.{});
+    if (r.spans.len > 0) gpa.free(r.spans);
+    return r.source;
+}
+
+fn renderPreludeWithSpans(
+    gpa: std.mem.Allocator,
+    decls: []const DeclEntry,
+    vars: []const VarEntry,
+    decl_origins: []const DeclOrigin,
+    var_origins: []const VarOrigin,
+) !RenderedPrelude {
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
+    var spans: std.ArrayList(wrapper.PreludeLineSpan) = .empty;
+    errdefer spans.deinit(gpa);
 
+    var cur_line: usize = 1;
     const has_std = hasDeclNamed(decls, "std");
     const has_rt = hasDeclNamed(decls, "rt");
-    if (!has_std) try out.writer.writeAll("pub const std = @import(\"std\");\n");
-    if (!has_rt) try out.writer.writeAll("pub const rt = @import(\"kernel_rt\");\n");
+    if (!has_std) {
+        try out.writer.writeAll("pub const std = @import(\"std\");\n");
+        cur_line += 1;
+    }
+    if (!has_rt) {
+        try out.writer.writeAll("pub const rt = @import(\"kernel_rt\");\n");
+        cur_line += 1;
+    }
 
     for (decls) |d| {
+        const start_line = cur_line;
         try out.writer.writeAll(d.source);
+        var line_count = countNewlines(d.source);
         if (d.source.len == 0 or d.source[d.source.len - 1] != '\n') {
             try out.writer.writeByte('\n');
+            line_count += 1;
+        }
+        const end_line = start_line + (if (line_count > 0) line_count - 1 else 0);
+        cur_line += line_count;
+
+        for (decl_origins) |orig| {
+            if (std.mem.eql(u8, orig.name, d.name)) {
+                try spans.append(gpa, .{
+                    .prelude_start = start_line,
+                    .prelude_end = end_line,
+                    .cell_start = orig.cell_line,
+                    .added_pub_prefix = orig.added_pub,
+                });
+                break;
+            }
         }
     }
 
@@ -1589,6 +1709,8 @@ fn renderPrelude(gpa: std.mem.Allocator, decls: []const DeclEntry, vars: []const
     // Stale/lost variables are intentionally excluded so redefined structs never break prelude.zig!
     for (vars, 0..) |v, idx| {
         if (v.status != .live) continue;
+        const start_line = cur_line;
+        const before_len = out.written().len;
         if (v.type_expr) |ts| {
             try out.writer.print("pub const __zk_var_T_{s} = {s};\n", .{ v.name, ts });
         } else {
@@ -1619,9 +1741,29 @@ fn renderPrelude(gpa: std.mem.Allocator, decls: []const DeclEntry, vars: []const
                 try out.writer.print("break :blk ({s}); }}));\n", .{inner_expr});
             }
         }
+        const added_newlines = countNewlines(out.written()[before_len..]);
+        const end_line = start_line + (if (added_newlines > 0) added_newlines - 1 else 0);
+        cur_line += added_newlines;
+
+        for (var_origins) |vo| {
+            if (std.mem.eql(u8, vo.name, v.name)) {
+                try spans.append(gpa, .{
+                    .prelude_start = start_line,
+                    .prelude_end = end_line,
+                    .cell_start = vo.cell_line,
+                    .added_pub_prefix = false,
+                });
+                break;
+            }
+        }
     }
 
-    return out.toOwnedSlice();
+    const src = try out.toOwnedSlice();
+    errdefer gpa.free(src);
+    return .{
+        .source = src,
+        .spans = try spans.toOwnedSlice(gpa),
+    };
 }
 
 /// Write Line 1 of `cell.zig` containing `std`, `rt`, `__zk_p`, and single-line aliases for all

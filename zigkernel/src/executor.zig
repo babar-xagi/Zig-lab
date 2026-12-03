@@ -78,6 +78,8 @@ pub const ExecutorOptions = struct {
     zig_override: ?[]const u8 = null,
     worker_exe_override: ?[]const u8 = null,
     hot_reload: bool = (builtin.os.tag == .linux),
+    allow_unknown_zig: bool = false,
+    skip_version_check: bool = false,
 };
 
 const ActiveChild = struct {
@@ -171,52 +173,7 @@ fn killPid(pid: std.process.Child.Id, pidfd: ?std.posix.fd_t) void {
     }
 }
 
-fn pathExists(io: Io, abs_path: []const u8) bool {
-    const f = Io.Dir.openFileAbsolute(io, abs_path, .{ .mode = .read_only }) catch return false;
-    f.close(io);
-    return true;
-}
-
-/// Resolve the Zig compiler executable:
-/// 1. Explicit `--zig` CLI override
-/// 2. `ZIG` environment variable
-/// 3. `zig` found on `PATH`
-/// 4. `$HOME/.local/bin/zig` (common WSL2/Linux user install path)
-/// 5. Fallback `"zig"`
-pub fn resolveZigExecutable(
-    gpa: std.mem.Allocator,
-    io: Io,
-    environ_map: *const std.process.Environ.Map,
-    override_path: ?[]const u8,
-) ![]u8 {
-    if (override_path) |p| {
-        if (p.len > 0) return gpa.dupe(u8, p);
-    }
-    if (environ_map.get("ZIG")) |env_zig| {
-        if (env_zig.len > 0) return gpa.dupe(u8, env_zig);
-    }
-    if (environ_map.get("PATH")) |path_val| {
-        var it = std.mem.splitScalar(u8, path_val, std.fs.path.delimiter);
-        while (it.next()) |dir| {
-            if (dir.len == 0) continue;
-            const candidate = try std.fs.path.join(gpa, &.{ dir, "zig" });
-            if (std.fs.path.isAbsolute(candidate) and pathExists(io, candidate)) {
-                return candidate;
-            }
-            gpa.free(candidate);
-        }
-    }
-    if (environ_map.get("HOME")) |home| {
-        if (home.len > 0) {
-            const candidate = try std.fs.path.join(gpa, &.{ home, ".local", "bin", "zig" });
-            if (pathExists(io, candidate)) {
-                return candidate;
-            }
-            gpa.free(candidate);
-        }
-    }
-    return gpa.dupe(u8, "zig");
-}
+pub const resolveZigExecutable = compiler.resolveZigExecutable;
 
 pub const Executor = struct {
     gpa: std.mem.Allocator,
@@ -248,8 +205,22 @@ pub const Executor = struct {
         environ_map: *const std.process.Environ.Map,
         opts: ExecutorOptions,
     ) !Executor {
-        const zig_exe = try resolveZigExecutable(gpa, io, environ_map, opts.zig_override);
+        const zig_exe = try compiler.resolveZigExecutable(gpa, io, environ_map, opts.zig_override);
         errdefer gpa.free(zig_exe);
+
+        if (!opts.skip_version_check) {
+            const env_allow = if (environ_map.get("ZIGKERNEL_ALLOW_UNKNOWN_ZIG")) |v|
+                (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true"))
+            else
+                false;
+            var vchk = try compiler.verifyZigVersion(gpa, io, environ_map, zig_exe, opts.allow_unknown_zig or env_allow);
+            defer vchk.deinit(gpa);
+            switch (vchk) {
+                .ok => {},
+                .incompatible => return error.UnsupportedZigVersion,
+                .spawn_error => return error.ZigNotFound,
+            }
+        }
 
         const uuid = protocol.generateUuidV4(io);
         const dir_name = uuid[0..13];
@@ -264,7 +235,13 @@ pub const Executor = struct {
                     gpa.free(shm_path);
                 }
             }
-            const tmp_path = try std.fmt.allocPrint(gpa, "/tmp/zigkernel-{s}", .{dir_name});
+            const tmp_root: []const u8 = if (builtin.os.tag == .windows)
+                (environ_map.get("TEMP") orelse environ_map.get("TMP") orelse ".")
+            else
+                "/tmp";
+            const tmp_dir_name = try std.fmt.allocPrint(gpa, "zigkernel-{s}", .{dir_name});
+            defer gpa.free(tmp_dir_name);
+            const tmp_path = try std.fs.path.join(gpa, &.{ tmp_root, tmp_dir_name });
             try Io.Dir.cwd().createDirPath(io, tmp_path);
             break :blk tmp_path;
         };
@@ -530,9 +507,9 @@ pub const Executor = struct {
                 var build_res = blk: {
                     defer self.compiling.store(false, .release);
                     if (effective_opt == .debug) {
-                        break :blk try cd.buildCellWithPrelude(c.cell_source, c.prelude_source, c.header_lines);
+                        break :blk try cd.buildCellWithPrelude(c.cell_source, c.prelude_source, c.header_lines, c.prelude_spans);
                     } else {
-                        break :blk try cd.buildOptimizedCell(c.cell_source, c.prelude_source, c.header_lines, effective_opt);
+                        break :blk try cd.buildOptimizedCell(c.cell_source, c.prelude_source, c.header_lines, effective_opt, c.prelude_spans);
                     }
                 };
                 defer build_res.deinit(self.gpa);

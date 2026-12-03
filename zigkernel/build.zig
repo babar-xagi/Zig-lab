@@ -10,6 +10,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    root_mod.addAnonymousImport("zig_version", .{
+        .root_source_file = b.path(".zig-version"),
+    });
 
     const exe = b.addExecutable(.{
         .name = "zigkernel",
@@ -28,7 +31,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
     run_unit_tests.step.dependOn(b.getInstallStep());
-    run_unit_tests.setEnvironmentVariable("ZIGKERNEL_WORKER_EXE", "zig-out/bin/zigkernel");
+    run_unit_tests.setCwd(b.path("."));
+    run_unit_tests.setEnvironmentVariable("ZIGKERNEL_WORKER_EXE", b.pathJoin(&.{ "zig-out", "bin", exe.out_filename }));
     const test_step = b.step("test", "Run zigkernel unit and integration tests");
     test_step.dependOn(&run_unit_tests.step);
 }

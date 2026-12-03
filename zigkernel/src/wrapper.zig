@@ -31,6 +31,13 @@ pub const CompletenessResult = struct {
     indent: []const u8,
 };
 
+pub const PreludeLineSpan = struct {
+    prelude_start: usize, // 1-based inclusive line in prelude.zig
+    prelude_end: usize, // 1-based inclusive line in prelude.zig
+    cell_start: usize, // 1-based line in user's cell.zig
+    added_pub_prefix: bool = false, // true when `pub ` (4 bytes) was prepended to line 1
+};
+
 pub const RemappedDiagnostics = struct {
     ename: []u8,
     evalue: []u8,
@@ -332,6 +339,18 @@ pub fn remapLine(
     cell_file_path: []const u8,
     header_lines: usize,
 ) ![]u8 {
+    return remapLineWithPrelude(gpa, line, cell_file_path, header_lines, &.{});
+}
+
+/// Rewrite `<cell_path>:<line>:<col>:` and current-cell `prelude.zig:<line>:<col>:` occurrences,
+/// stripping temporary directory paths to `cell.zig` and mapping back to exact user cell line numbers.
+pub fn remapLineWithPrelude(
+    gpa: std.mem.Allocator,
+    line: []const u8,
+    cell_file_path: []const u8,
+    header_lines: usize,
+    prelude_spans: []const PreludeLineSpan,
+) ![]u8 {
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
 
@@ -391,16 +410,100 @@ pub fn remapLine(
         }
     }
 
-    const remapped = try out.toOwnedSlice();
+    var remapped = try out.toOwnedSlice();
     if (std.fs.path.dirname(cell_file_path)) |dir| {
         const prelude_full = try std.fmt.allocPrint(gpa, "{s}/prelude.zig", .{dir});
         defer gpa.free(prelude_full);
         if (std.mem.indexOf(u8, remapped, prelude_full) != null) {
-            defer gpa.free(remapped);
-            return std.mem.replaceOwned(u8, gpa, remapped, prelude_full, "prelude.zig");
+            const replaced = try std.mem.replaceOwned(u8, gpa, remapped, prelude_full, "prelude.zig");
+            gpa.free(remapped);
+            remapped = replaced;
         }
     }
+    if (std.mem.indexOf(u8, remapped, "release/prelude.zig:") != null) {
+        const replaced = try std.mem.replaceOwned(u8, gpa, remapped, "release/prelude.zig:", "prelude.zig:");
+        gpa.free(remapped);
+        remapped = replaced;
+    }
+
+    if (prelude_spans.len > 0 and std.mem.indexOf(u8, remapped, "prelude.zig:") != null) {
+        const mapped_prelude = try remapPreludeOccurrences(gpa, remapped, prelude_spans);
+        gpa.free(remapped);
+        return mapped_prelude;
+    }
+
     return remapped;
+}
+
+fn remapPreludeOccurrences(
+    gpa: std.mem.Allocator,
+    line: []const u8,
+    prelude_spans: []const PreludeLineSpan,
+) ![]u8 {
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    var pos: usize = 0;
+    while (pos < line.len) {
+        const match = std.mem.indexOfPos(u8, line, pos, "prelude.zig:") orelse {
+            try out.writer.writeAll(line[pos..]);
+            break;
+        };
+        if (match > 0 and line[match - 1] != ' ' and line[match - 1] != '(' and line[match - 1] != '\t') {
+            try out.writer.writeAll(line[pos .. match + 1]);
+            pos = match + 1;
+            continue;
+        }
+
+        const after_tag = match + "prelude.zig:".len;
+        var num_end = after_tag;
+        while (num_end < line.len and std.ascii.isDigit(line[num_end])) : (num_end += 1) {}
+        if (num_end == after_tag) {
+            try out.writer.writeAll(line[pos..after_tag]);
+            pos = after_tag;
+            continue;
+        }
+
+        const raw_line = std.fmt.parseInt(usize, line[after_tag..num_end], 10) catch {
+            try out.writer.writeAll(line[pos..num_end]);
+            pos = num_end;
+            continue;
+        };
+
+        var matched_span: ?PreludeLineSpan = null;
+        for (prelude_spans) |sp| {
+            if (raw_line >= sp.prelude_start and raw_line <= sp.prelude_end) {
+                matched_span = sp;
+                break;
+            }
+        }
+        if (matched_span == null) {
+            try out.writer.writeAll(line[pos..num_end]);
+            pos = num_end;
+            continue;
+        }
+
+        const sp = matched_span.?;
+        const mapped_line = sp.cell_start + (raw_line - sp.prelude_start);
+        try out.writer.writeAll(line[pos..match]);
+        try out.writer.print("cell.zig:{d}", .{mapped_line});
+        pos = num_end;
+
+        // Adjust optional `:<col>` if `pub ` (4 bytes) was prepended on the first line of this declaration.
+        if (sp.added_pub_prefix and raw_line == sp.prelude_start and pos < line.len and line[pos] == ':') {
+            var col_end = pos + 1;
+            while (col_end < line.len and std.ascii.isDigit(line[col_end])) : (col_end += 1) {}
+            if (col_end > pos + 1) {
+                if (std.fmt.parseInt(usize, line[pos + 1 .. col_end], 10)) |raw_col| {
+                    const adj_col = if (raw_col > 4) raw_col - 4 else 1;
+                    try out.writer.print(":{d}", .{adj_col});
+                    pos = col_end;
+                } else |_| {}
+            }
+        }
+    }
+
+    return out.toOwnedSlice();
 }
 
 /// Convert raw `zig build-exe` compiler stderr into clean, line-mapped Jupyter `error` fields.
@@ -409,6 +512,16 @@ pub fn remapCompileDiagnostics(
     raw_stderr: []const u8,
     cell_file_path: []const u8,
     header_lines: usize,
+) !RemappedDiagnostics {
+    return remapCompileDiagnosticsWithPrelude(gpa, raw_stderr, cell_file_path, header_lines, &.{});
+}
+
+pub fn remapCompileDiagnosticsWithPrelude(
+    gpa: std.mem.Allocator,
+    raw_stderr: []const u8,
+    cell_file_path: []const u8,
+    header_lines: usize,
+    prelude_spans: []const PreludeLineSpan,
 ) !RemappedDiagnostics {
     var lines: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -447,7 +560,7 @@ pub fn remapCompileDiagnostics(
             continue;
         }
 
-        const mapped = try remapLine(gpa, trimmed_cr, cell_file_path, header_lines);
+        const mapped = try remapLineWithPrelude(gpa, trimmed_cr, cell_file_path, header_lines, prelude_spans);
         if ((std.mem.indexOf(u8, mapped, "cell.zig:") != null or std.mem.indexOf(u8, mapped, "prelude.zig:") != null) and
             std.mem.indexOf(u8, mapped, ": error:") != null)
         {
@@ -554,6 +667,26 @@ test "remapCompileDiagnostics maps line numbers and strips start.zig noise" {
     );
     try std.testing.expectEqual(@as(usize, 3), diag.traceback.len);
     try std.testing.expectEqualStrings(diag.evalue, diag.traceback[0]);
+}
+
+test "remapCompileDiagnosticsWithPrelude maps current-cell prelude declarations back to cell.zig" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\/dev/shm/zigkernel-123/prelude.zig:6:20: error: expected type 'i32', found '*const [4:0]u8'
+        \\pub const x: i32 = "nope";
+        \\                   ^~~~~~
+        \\
+    ;
+    const spans = [_]PreludeLineSpan{
+        .{ .prelude_start = 6, .prelude_end = 6, .cell_start = 1, .added_pub_prefix = true },
+    };
+    var diag = try remapCompileDiagnosticsWithPrelude(gpa, raw, "/dev/shm/zigkernel-123/cell.zig", 2, &spans);
+    defer diag.deinit(gpa);
+
+    try std.testing.expectEqualStrings(
+        "cell.zig:1:16: error: expected type 'i32', found '*const [4:0]u8'",
+        diag.evalue,
+    );
 }
 
 test "classifyCompletenessAst distinguishes complete, incomplete, and invalid Zig" {

@@ -27,6 +27,8 @@ pub const KernelOptions = struct {
     zig_exe_override: ?[]const u8 = null,
     worker_exe_override: ?[]const u8 = null,
     hot_reload: bool = (builtin.os.tag == .linux),
+    allow_unknown_zig: bool = false,
+    skip_version_check: bool = false,
 };
 
 pub const Kernel = struct {
@@ -69,6 +71,8 @@ pub const Kernel = struct {
             .zig_override = opts.zig_exe_override,
             .worker_exe_override = opts.worker_exe_override,
             .hot_reload = opts.hot_reload,
+            .allow_unknown_zig = opts.allow_unknown_zig,
+            .skip_version_check = opts.skip_version_check,
         });
         errdefer exec.deinit();
 

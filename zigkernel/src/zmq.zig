@@ -93,7 +93,7 @@ pub fn validateGreeting(g: *const [greeting_len]u8) !void {
     if (!std.mem.eql(u8, g[12..17], "NULL\x00")) return error.UnsupportedSecurityMechanism;
 }
 
-pub fn setTcpNoDelay(fd: std.posix.fd_t) void {
+pub fn setTcpNoDelay(fd: net.Socket.Handle) void {
     if (builtin.os.tag == .linux or builtin.os.tag == .macos or builtin.os.tag == .freebsd) {
         const one: c_int = 1;
         std.posix.setsockopt(

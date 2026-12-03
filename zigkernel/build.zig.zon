@@ -1,6 +1,6 @@
 .{
     .name = .zigkernel,
-    .version = "0.5.0",
+    .version = "1.0.0",
     .fingerprint = 0xee21af16848ec646,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

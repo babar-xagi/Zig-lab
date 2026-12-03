@@ -20,6 +20,179 @@ const wrapper = @import("wrapper.zig");
 
 const embedded_kernel_rt = @embedFile("kernel_rt.zig");
 
+/// Single source of truth for the pinned Zig toolchain version (`zigkernel/.zig-version`).
+pub const pinned_zig_version: []const u8 = std.mem.trim(u8, @embedFile("zig_version"), " \t\r\n");
+
+pub const ZigVersionResult = union(enum) {
+    ok: []u8,
+    incompatible: struct {
+        detected: []u8,
+        message: []u8,
+    },
+    spawn_error: []u8,
+
+    pub fn deinit(self: *ZigVersionResult, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .ok => |v| gpa.free(v),
+            .incompatible => |info| {
+                gpa.free(info.detected);
+                gpa.free(info.message);
+            },
+            .spawn_error => |m| gpa.free(m),
+        }
+        self.* = .{ .ok = &.{} };
+    }
+};
+
+fn pathExists(io: Io, abs_path: []const u8) bool {
+    const f = Io.Dir.openFileAbsolute(io, abs_path, .{ .mode = .read_only }) catch return false;
+    f.close(io);
+    return true;
+}
+
+/// Resolve the Zig compiler executable (isolated here as the single compiler-facing module):
+/// 1. Explicit `--zig` CLI override
+/// 2. `ZIG` environment variable
+/// 3. `zig` found on `PATH`
+/// 4. `$HOME/.local/bin/zig` (common Linux/WSL2 user install path)
+/// 5. Fallback `"zig"`
+pub fn resolveZigExecutable(
+    gpa: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    override_path: ?[]const u8,
+) ![]u8 {
+    if (override_path) |p| {
+        if (p.len > 0) return gpa.dupe(u8, p);
+    }
+    if (environ_map.get("ZIG")) |env_zig| {
+        if (env_zig.len > 0) return gpa.dupe(u8, env_zig);
+    }
+    const exe_name = if (builtin.os.tag == .windows) "zig.exe" else "zig";
+    if (environ_map.get("PATH")) |path_val| {
+        var it = std.mem.splitScalar(u8, path_val, std.fs.path.delimiter);
+        while (it.next()) |dir| {
+            if (dir.len == 0) continue;
+            const candidate = try std.fs.path.join(gpa, &.{ dir, exe_name });
+            if (std.fs.path.isAbsolute(candidate) and pathExists(io, candidate)) {
+                return candidate;
+            }
+            gpa.free(candidate);
+        }
+    }
+    if (environ_map.get("HOME")) |home| {
+        if (home.len > 0) {
+            const candidate = try std.fs.path.join(gpa, &.{ home, ".local", "bin", exe_name });
+            if (pathExists(io, candidate)) {
+                return candidate;
+            }
+            gpa.free(candidate);
+        }
+    }
+    return gpa.dupe(u8, exe_name);
+}
+
+/// Extract `<major>.<minor>` prefix from a semantic version string (e.g. `"0.17.1-dev.4"` -> `"0.17"`).
+pub fn majorMinorPrefix(ver: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, ver, " \t\r\n");
+    if (trimmed.len < 3) return null;
+
+    var i: usize = 0;
+    const major_start = i;
+    while (i < trimmed.len and std.ascii.isDigit(trimmed[i])) : (i += 1) {}
+    if (i == major_start or i >= trimmed.len or trimmed[i] != '.') return null;
+    i += 1; // skip '.'
+
+    const minor_start = i;
+    while (i < trimmed.len and std.ascii.isDigit(trimmed[i])) : (i += 1) {}
+    if (i == minor_start) return null;
+
+    // Must end here or be followed by '.' (patch) or '-' / '+' (prerelease/metadata)
+    if (i < trimmed.len and trimmed[i] != '.' and trimmed[i] != '-' and trimmed[i] != '+') {
+        return null;
+    }
+    return trimmed[0..i];
+}
+
+/// Check whether `detected` matches the pinned `major.minor` series (e.g. `0.17.x`).
+pub fn isSupportedZigVersion(detected: []const u8, pinned: []const u8) bool {
+    const det_mm = majorMinorPrefix(detected) orelse return false;
+    const pin_mm = majorMinorPrefix(pinned) orelse return false;
+    return std.mem.eql(u8, det_mm, pin_mm);
+}
+
+/// Invoke `<zig_exe> version` and verify compatibility with `.zig-version` (`0.17.x`).
+pub fn verifyZigVersion(
+    gpa: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    zig_exe: []const u8,
+    allow_unknown: bool,
+) !ZigVersionResult {
+    var child = std.process.spawn(io, .{
+        .argv = &.{ zig_exe, "version" },
+        .cwd = .inherit,
+        .environ_map = environ_map,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch |err| {
+        const msg = try std.fmt.allocPrint(
+            gpa,
+            "Failed to execute Zig compiler '{s}': {s}. Install Zig {s} (0.17.x) or specify --zig <path> / ZIG=<path>.",
+            .{ zig_exe, @errorName(err), pinned_zig_version },
+        );
+        return .{ .spawn_error = msg };
+    };
+    errdefer child.kill(io);
+
+    var mr_buf: Io.File.MultiReader.Buffer(2) = undefined;
+    var mr: Io.File.MultiReader = undefined;
+    mr.init(gpa, io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer mr.deinit();
+
+    while (mr.fill(1024, .none)) |_| {} else |err| switch (err) {
+        error.EndOfStream => {},
+        else => |e| return e,
+    }
+    mr.checkAnyError() catch {};
+
+    const term = try child.wait(io);
+    const stdout_bytes = try mr.toOwnedSlice(0);
+    defer gpa.free(stdout_bytes);
+    const stderr_bytes = try mr.toOwnedSlice(1);
+    defer gpa.free(stderr_bytes);
+
+    if (!term.success()) {
+        const detail = std.mem.trim(u8, if (stderr_bytes.len > 0) stderr_bytes else stdout_bytes, " \t\r\n");
+        const msg = try std.fmt.allocPrint(
+            gpa,
+            "'{s} version' exited unsuccessfully: {s}",
+            .{ zig_exe, if (detail.len > 0) detail else "non-zero exit" },
+        );
+        return .{ .spawn_error = msg };
+    }
+
+    const detected = std.mem.trim(u8, stdout_bytes, " \t\r\n");
+    if (allow_unknown or isSupportedZigVersion(detected, pinned_zig_version)) {
+        return .{ .ok = try gpa.dupe(u8, detected) };
+    }
+
+    const expected_mm = majorMinorPrefix(pinned_zig_version) orelse pinned_zig_version;
+    const msg = try std.fmt.allocPrint(
+        gpa,
+        "Unsupported Zig version '{s}' at '{s}'. zigkernel requires Zig {s}.x (pinned: {s}). Install Zig {s}, set --zig <path> / ZIG=<path>, or pass --allow-unknown-zig to override.",
+        .{ detected, zig_exe, expected_mm, pinned_zig_version, pinned_zig_version },
+    );
+    errdefer gpa.free(msg);
+    return .{
+        .incompatible = .{
+            .detected = try gpa.dupe(u8, detected),
+            .message = msg,
+        },
+    };
+}
+
 const generated_build_zig =
     \\const std = @import("std");
     \\
@@ -837,6 +1010,7 @@ pub const CompilerDaemon = struct {
         cell_source: []const u8,
         prelude_source: []const u8,
         header_lines: usize,
+        prelude_spans: []const wrapper.PreludeLineSpan,
     ) !BuildResult {
         self.ensureReady() catch |err| {
             if (self.interrupted.load(.acquire)) return .interrupted;
@@ -871,11 +1045,12 @@ pub const CompilerDaemon = struct {
                     return self.copyArtifactToUniqueGen(art_rel, 0, true);
                 }
             } else if (self.last_error_text) |err_txt| {
-                const diag = try wrapper.remapCompileDiagnostics(
+                const diag = try wrapper.remapCompileDiagnosticsWithPrelude(
                     self.gpa,
                     err_txt,
                     self.cell_src_path,
                     header_lines,
+                    prelude_spans,
                 );
                 return .{ .compile_error = diag };
             }
@@ -936,11 +1111,12 @@ pub const CompilerDaemon = struct {
                 if (self.last_error_text) |old| self.gpa.free(old);
                 self.last_error_text = err_copy;
 
-                const diag = try wrapper.remapCompileDiagnostics(
+                const diag = try wrapper.remapCompileDiagnosticsWithPrelude(
                     self.gpa,
                     outcome.error_text,
                     self.cell_src_path,
                     header_lines,
+                    prelude_spans,
                 );
                 return .{ .compile_error = diag };
             }
@@ -969,7 +1145,7 @@ pub const CompilerDaemon = struct {
         cell_source: []const u8,
         header_lines: usize,
     ) !BuildResult {
-        return self.buildCellWithPrelude(cell_source, initial_prelude_zig, header_lines);
+        return self.buildCellWithPrelude(cell_source, initial_prelude_zig, header_lines, &.{});
     }
 
     /// Inspect or update session compiler flags (`%flags`).
@@ -1107,6 +1283,7 @@ pub const CompilerDaemon = struct {
         prelude_source: []const u8,
         header_lines: usize,
         opt_mode: OptimizeMode,
+        prelude_spans: []const wrapper.PreludeLineSpan,
     ) !BuildResult {
         const rel_hash = computeOptimizedBuildHash(opt_mode, self.config, prelude_source, cell_source);
         if (self.has_last_rel_build and std.mem.eql(u8, &rel_hash, &self.last_rel_hash)) {
@@ -1235,11 +1412,12 @@ pub const CompilerDaemon = struct {
             const stdout_bytes = try mr.toOwnedSlice(0);
             defer self.gpa.free(stdout_bytes);
             const diag_src = if (stderr_bytes.len > 0) stderr_bytes else stdout_bytes;
-            const diag = try wrapper.remapCompileDiagnostics(
+            const diag = try wrapper.remapCompileDiagnosticsWithPrelude(
                 self.gpa,
                 diag_src,
                 self.release_cell_path,
                 header_lines,
+                prelude_spans,
             );
             return .{ .compile_error = diag };
         }
@@ -1627,4 +1805,16 @@ test "OptimizeMode parses Zig 0.17.1 and legacy spellings cleanly" {
     try std.testing.expectEqual(OptimizeMode.small, OptimizeMode.parse("small").?);
     try std.testing.expectEqual(OptimizeMode.small, OptimizeMode.parse("ReleaseSmall").?);
     try std.testing.expect(OptimizeMode.parse("bogus") == null);
+}
+
+test "pinned .zig-version guard accepts 0.17.x and rejects unknown versions" {
+    try std.testing.expectEqualStrings("0.17.1", pinned_zig_version);
+    try std.testing.expect(isSupportedZigVersion("0.17.1", pinned_zig_version));
+    try std.testing.expect(isSupportedZigVersion("0.17.0", pinned_zig_version));
+    try std.testing.expect(isSupportedZigVersion("0.17.2-dev.123+abc", pinned_zig_version));
+    try std.testing.expect(!isSupportedZigVersion("0.16.0", pinned_zig_version));
+    try std.testing.expect(!isSupportedZigVersion("0.15.2", pinned_zig_version));
+    try std.testing.expect(!isSupportedZigVersion("0.18.0", pinned_zig_version));
+    try std.testing.expect(!isSupportedZigVersion("", pinned_zig_version));
+    try std.testing.expect(!isSupportedZigVersion("unknown-zig", pinned_zig_version));
 }

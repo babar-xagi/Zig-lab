@@ -4,6 +4,7 @@
 //! running `zigkernel` binary so JupyterLab and `jupyter_client` discover it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 pub const KernelSpec = struct {
@@ -17,6 +18,25 @@ pub fn resolveDefaultKernelsDir(
     gpa: std.mem.Allocator,
     environ_map: *const std.process.Environ.Map,
 ) ![]u8 {
+    if (environ_map.get("JUPYTER_DATA_DIR")) |jdir| {
+        if (jdir.len > 0) {
+            return std.fs.path.join(gpa, &.{ jdir, "kernels" });
+        }
+    }
+    if (builtin.os.tag == .windows) {
+        if (environ_map.get("APPDATA")) |appdata| {
+            if (appdata.len > 0) {
+                return std.fs.path.join(gpa, &.{ appdata, "jupyter", "kernels" });
+            }
+        }
+    }
+    if (builtin.os.tag.isDarwin()) {
+        if (environ_map.get("HOME")) |home| {
+            if (home.len > 0) {
+                return std.fs.path.join(gpa, &.{ home, "Library", "Jupyter", "kernels" });
+            }
+        }
+    }
     if (environ_map.get("XDG_DATA_HOME")) |xdg| {
         if (xdg.len > 0) {
             return std.fs.path.join(gpa, &.{ xdg, "jupyter", "kernels" });

@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release version label (used for artifact filenames on manual dispatch)"
+        required: false
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-artifacts:
+    name: Build ${{ matrix.artifact }} (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: linux-x86_64
+            target: x86_64-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - artifact: linux-aarch64
+            target: aarch64-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - artifact: macos-aarch64
+            target: aarch64-macos
+            ext: ""
+            archive: tar.gz
+          - artifact: macos-x86_64
+            target: x86_64-macos
+            ext: ""
+            archive: tar.gz
+          - artifact: windows-x86_64
+            target: x86_64-windows-gnu
+            ext: ".exe"
+            archive: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag & pinned Zig version
+        id: meta
+        run: |
+          ZIG_VER="$(tr -d ' \t\r\n' < zigkernel/.zig-version)"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ github.event.inputs.tag || 'v1.0.0' }}"
+          fi
+          echo "zig_version=${ZIG_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Zig toolchain
+        id: zig-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/opt/zig-${{ steps.meta.outputs.zig_version }}
+          key: zig-x86_64-linux-${{ steps.meta.outputs.zig_version }}
+
+      - name: Install pinned Zig toolchain
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        env:
+          ZIG_VER: ${{ steps.meta.outputs.zig_version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, tarfile, urllib.request
+
+          ver = os.environ["ZIG_VER"]
+          dest = pathlib.Path.home() / ".local" / "opt" / f"zig-{ver}"
+          dest.mkdir(parents=True, exist_ok=True)
+          tarball_url = None
+          expected_sha = None
+          try:
+              with urllib.request.urlopen("https://ziglang.org/download/index.json", timeout=30) as r:
+                  idx = json.load(r)
+              entry = idx.get(ver, {}).get("x86_64-linux")
+              if entry:
+                  tarball_url = entry["tarball"]
+                  expected_sha = entry.get("shasum")
+          except Exception:
+              pass
+          candidates = [u for u in [
+              tarball_url,
+              f"https://ziglang.org/download/{ver}/zig-x86_64-linux-{ver}.tar.xz",
+              f"https://ziglang.org/download/{ver}/zig-linux-x86_64-{ver}.tar.xz",
+          ] if u]
+          archive = pathlib.Path(f"/tmp/zig-{ver}.tar.xz")
+          for url in candidates:
+              try:
+                  urllib.request.urlretrieve(url, archive)
+                  break
+              except Exception:
+                  continue
+          else:
+              raise SystemExit(f"Failed to download Zig {ver}")
+          if expected_sha:
+              got_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+              if got_sha != expected_sha:
+                  raise SystemExit(f"SHA256 mismatch: {got_sha}")
+          with tarfile.open(archive, "r:xz") as tf:
+              members = tf.getmembers()
+              prefix = members[0].name.split("/")[0] + "/"
+              for m in members:
+                  if m.name == prefix.rstrip("/"):
+                      continue
+                  if m.name.startswith(prefix):
+                      m.name = m.name[len(prefix):]
+                  tf.extract(m, dest, filter="data")
+          archive.unlink(missing_ok=True)
+          PY
+
+      - name: Build ReleaseSafe binary
+        run: |
+          "$HOME/.local/opt/zig-${{ steps.meta.outputs.zig_version }}/zig" build \
+            --build-file zigkernel/build.zig \
+            -Dtarget=${{ matrix.target }} \
+            -Doptimize=safe \
+            -p dist-build
+
+      - name: Package release archive
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARTIFACT: ${{ matrix.artifact }}
+          EXT: ${{ matrix.ext }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          STAGE="zigkernel-${TAG}-${ARTIFACT}"
+          mkdir -p "${STAGE}" dist
+          cp "dist-build/bin/zigkernel${EXT}" "${STAGE}/"
+          cp zigkernel/.zig-version "${STAGE}/"
+          cp doc/user.md "${STAGE}/USER_GUIDE.md"
+          if [ -f LICENSE ]; then cp LICENSE "${STAGE}/"; fi
+          if [ -f README.md ]; then cp README.md "${STAGE}/"; fi
+          if [ "${ARCHIVE}" = "tar.gz" ]; then
+            tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          else
+            zip -r "dist/${STAGE}.zip" "${STAGE}"
+          fi
+          ls -lh dist/
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact }}
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-artifacts
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum zigkernel-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          ZIG_VER="$(tr -d ' \t\r\n' < zigkernel/.zig-version)"
+          ZIG_SERIES="${ZIG_VER%.*}.x"
+          cat > release-notes.md <<EOF
+          ## zigkernel ${TAG}
+
+          Native, pure-Zig Jupyter kernel for Zig (zero \`libzmq\` / Python runtime dependencies).
+
+          > **Toolchain requirement:** Needs **Zig ${ZIG_SERIES}** (pinned in \`.zig-version\`: \`${ZIG_VER}\`).
+          > Unsupported Zig versions are refused at startup with a clear message (override with \`--allow-unknown-zig\` or \`ZIGKERNEL_ALLOW_UNKNOWN_ZIG=1\`).
+
+          ### Quick Install
+          \`\`\`bash
+          # 1. Extract the archive for your OS/arch
+          tar -xzf zigkernel-${TAG}-linux-x86_64.tar.gz
+          cd zigkernel-${TAG}-linux-x86_64
+
+          # 2. Verify your Zig ${ZIG_SERIES} toolchain & install the Jupyter kernelspec
+          ./zigkernel --check-zig
+          ./zigkernel --install
+
+          # 3. Launch JupyterLab and select the "Zig" kernel
+          jupyter lab
+          \`\`\`
+
+          ### Included Platforms
+          - \`linux-x86_64\` (hot-reload incremental BSP daemon + isolated worker)
+          - \`linux-aarch64\` (hot-reload incremental BSP daemon + isolated worker)
+          - \`macos-aarch64\` / \`macos-x86_64\`
+          - \`windows-x86_64\`
+          EOF
+          gh release create "${TAG}" release-assets/* \
+            --title "zigkernel ${TAG}" \
+            --notes-file release-notes.md

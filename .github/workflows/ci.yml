@@ -1,0 +1,239 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-linux:
+    name: Build, Test, Conformance & Benchmarks (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read pinned Zig version
+        id: zigver
+        run: |
+          ZIG_VER="$(tr -d ' \t\r\n' < zigkernel/.zig-version)"
+          echo "version=${ZIG_VER}" >> "$GITHUB_OUTPUT"
+          echo "Pinned Zig version: ${ZIG_VER}"
+
+      - name: Cache Zig toolchain
+        id: zig-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/opt/zig-${{ steps.zigver.outputs.version }}
+          key: zig-x86_64-linux-${{ steps.zigver.outputs.version }}
+
+      - name: Install pinned Zig toolchain
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        env:
+          ZIG_VER: ${{ steps.zigver.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, tarfile, urllib.request
+
+          ver = os.environ["ZIG_VER"]
+          dest = pathlib.Path.home() / ".local" / "opt" / f"zig-{ver}"
+          dest.mkdir(parents=True, exist_ok=True)
+
+          tarball_url = None
+          expected_sha = None
+          try:
+              with urllib.request.urlopen("https://ziglang.org/download/index.json", timeout=30) as r:
+                  idx = json.load(r)
+              entry = idx.get(ver, {}).get("x86_64-linux")
+              if entry:
+                  tarball_url = entry["tarball"]
+                  expected_sha = entry.get("shasum")
+          except Exception as e:
+              print(f"index.json lookup note: {e}")
+
+          candidates = [u for u in [
+              tarball_url,
+              f"https://ziglang.org/download/{ver}/zig-x86_64-linux-{ver}.tar.xz",
+              f"https://ziglang.org/download/{ver}/zig-linux-x86_64-{ver}.tar.xz",
+          ] if u]
+
+          archive = pathlib.Path(f"/tmp/zig-{ver}.tar.xz")
+          last_err = None
+          for url in candidates:
+              try:
+                  print(f"Downloading {url} ...")
+                  urllib.request.urlretrieve(url, archive)
+                  break
+              except Exception as e:
+                  last_err = e
+          else:
+              raise SystemExit(f"Failed to download Zig {ver}: {last_err}")
+
+          if expected_sha:
+              got_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+              if got_sha != expected_sha:
+                  raise SystemExit(f"SHA256 mismatch: expected {expected_sha}, got {got_sha}")
+              print(f"Verified SHA256: {got_sha}")
+
+          with tarfile.open(archive, "r:xz") as tf:
+              members = tf.getmembers()
+              prefix = members[0].name.split("/")[0] + "/"
+              for m in members:
+                  if m.name == prefix.rstrip("/"):
+                      continue
+                  if m.name.startswith(prefix):
+                      m.name = m.name[len(prefix):]
+                  tf.extract(m, dest, filter="data")
+          archive.unlink(missing_ok=True)
+          PY
+
+      - name: Add Zig to PATH and verify version
+        run: |
+          echo "$HOME/.local/opt/zig-${{ steps.zigver.outputs.version }}" >> "$GITHUB_PATH"
+          "$HOME/.local/opt/zig-${{ steps.zigver.outputs.version }}/zig" version
+
+      - name: Build zigkernel (Debug + ReleaseSafe check)
+        run: |
+          zig build --summary all --build-file zigkernel/build.zig
+          zig build -Doptimize=safe --summary all --build-file zigkernel/build.zig -p /tmp/zk-rel-check
+          /tmp/zk-rel-check/bin/zigkernel --version
+          /tmp/zk-rel-check/bin/zigkernel --check-zig
+          rm -rf /tmp/zk-rel-check
+
+      - name: Run Zig unit & live 5-socket integration tests
+        run: zig build test --summary all --build-file zigkernel/build.zig
+
+      - name: Verify CLI (--version, --check-zig, --install)
+        run: |
+          ./zigkernel/zig-out/bin/zigkernel --version
+          ./zigkernel/zig-out/bin/zigkernel --check-zig
+          ./zigkernel/zig-out/bin/zigkernel --install
+
+      - name: Run Phase 1-5 & Phase 7 Python verification suites
+        run: |
+          python3 -W error zigkernel/tests/test_phase1_protocol.py
+          python3 -W error zigkernel/tests/test_phase2_execution.py
+          python3 -W error zigkernel/tests/test_phase3_hotreload.py
+          python3 -W error zigkernel/tests/test_phase4_session.py
+          python3 -W error zigkernel/tests/test_phase5_polish.py
+          python3 -W error zigkernel/tests/test_phase7_ship.py
+
+      - name: Run CI performance benchmark & latency budget gate
+        run: |
+          python3 -W error zigkernel/tests/bench_ci.py --strict --json bench-metrics.json | tee bench-summary.md
+          cat bench-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Run official upstream jupyter_kernel_test conformance suite
+        run: |
+          uv run --with jupyter-kernel-test --with jupyter-client \
+            python zigkernel/tests/test_jupyter_conformance.py
+
+      - name: Verify zero leaked tmpfs session directories
+        run: |
+          if ls /dev/shm/zigkernel-* 1>/dev/null 2>&1; then
+            echo "Leaked /dev/shm/zigkernel-* directories found!" >&2
+            ls -la /dev/shm/zigkernel-* >&2
+            exit 1
+          fi
+          echo "tmpfs clean"
+
+      - name: Upload benchmark metrics artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-metrics-linux-x86_64
+          path: bench-metrics.json
+
+  cross-compile:
+    name: Cross-Compile (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-linux-gnu
+          - aarch64-macos
+          - x86_64-macos
+          - x86_64-windows-gnu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read pinned Zig version
+        id: zigver
+        run: echo "version=$(tr -d ' \t\r\n' < zigkernel/.zig-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Zig toolchain
+        id: zig-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/opt/zig-${{ steps.zigver.outputs.version }}
+          key: zig-x86_64-linux-${{ steps.zigver.outputs.version }}
+
+      - name: Install pinned Zig toolchain
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        env:
+          ZIG_VER: ${{ steps.zigver.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, tarfile, urllib.request
+
+          ver = os.environ["ZIG_VER"]
+          dest = pathlib.Path.home() / ".local" / "opt" / f"zig-{ver}"
+          dest.mkdir(parents=True, exist_ok=True)
+          tarball_url = None
+          expected_sha = None
+          try:
+              with urllib.request.urlopen("https://ziglang.org/download/index.json", timeout=30) as r:
+                  idx = json.load(r)
+              entry = idx.get(ver, {}).get("x86_64-linux")
+              if entry:
+                  tarball_url = entry["tarball"]
+                  expected_sha = entry.get("shasum")
+          except Exception:
+              pass
+          candidates = [u for u in [
+              tarball_url,
+              f"https://ziglang.org/download/{ver}/zig-x86_64-linux-{ver}.tar.xz",
+              f"https://ziglang.org/download/{ver}/zig-linux-x86_64-{ver}.tar.xz",
+          ] if u]
+          archive = pathlib.Path(f"/tmp/zig-{ver}.tar.xz")
+          for url in candidates:
+              try:
+                  urllib.request.urlretrieve(url, archive)
+                  break
+              except Exception:
+                  continue
+          else:
+              raise SystemExit(f"Failed to download Zig {ver}")
+          if expected_sha:
+              got_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+              if got_sha != expected_sha:
+                  raise SystemExit(f"SHA256 mismatch: {got_sha}")
+          with tarfile.open(archive, "r:xz") as tf:
+              members = tf.getmembers()
+              prefix = members[0].name.split("/")[0] + "/"
+              for m in members:
+                  if m.name == prefix.rstrip("/"):
+                      continue
+                  if m.name.startswith(prefix):
+                      m.name = m.name[len(prefix):]
+                  tf.extract(m, dest, filter="data")
+          archive.unlink(missing_ok=True)
+          PY
+
+      - name: Cross-compile ReleaseSafe binary
+        run: |
+          "$HOME/.local/opt/zig-${{ steps.zigver.outputs.version }}/zig" build \
+            --build-file zigkernel/build.zig \
+            -Dtarget=${{ matrix.target }} \
+            -Doptimize=safe \
+            -p /tmp/zk-${{ matrix.target }}
+          ls -lh /tmp/zk-${{ matrix.target }}/bin/

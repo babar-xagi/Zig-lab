@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const pinned_zig_version = std.mem.trim(u8, @embedFile("zig_version"), " \t\r\n");
 
 pub const protocol_version = "5.5";
 pub const delimiter = "<IDS|MSG>";
@@ -108,7 +109,7 @@ pub const InputReply = struct {
 
 pub const LanguageInfo = struct {
     name: []const u8 = "zig",
-    version: []const u8 = "0.17.1",
+    version: []const u8 = pinned_zig_version,
     mimetype: []const u8 = "text/x-zig",
     file_extension: []const u8 = ".zig",
     pygments_lexer: []const u8 = "zig",
@@ -124,9 +125,9 @@ pub const KernelInfoReply = struct {
     status: []const u8 = "ok",
     protocol_version: []const u8 = protocol_version,
     implementation: []const u8 = "zigkernel",
-    implementation_version: []const u8 = "0.5.0",
+    implementation_version: []const u8 = "1.0.0",
     language_info: LanguageInfo = .{},
-    banner: []const u8 = "ZigKernel 0.5.0 — Native Zig 0.17.1 Hot-Reload Stateful Jupyter Kernel",
+    banner: []const u8 = "ZigKernel 1.0.0 — Native Zig " ++ pinned_zig_version ++ " Hot-Reload Stateful Jupyter Kernel",
     debugger: bool = false,
     help_links: []const HelpLink = &.{
         .{ .text = "Zig Documentation", .url = "https://ziglang.org/documentation/master/" },
