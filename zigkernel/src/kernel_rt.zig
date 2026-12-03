@@ -6,11 +6,18 @@
 
 const std = @import("std");
 
-pub const abi_version: u32 = 2;
+pub const abi_version: u32 = 3;
 
 pub const StreamKind = enum(u8) {
     stdout = 0,
     stderr = 1,
+};
+
+pub const InputStatus = enum(u8) {
+    ok = 0,
+    not_allowed = 1,
+    interrupted = 2,
+    buffer_too_small = 3,
 };
 
 pub const SlotMode = enum(u8) {
@@ -63,6 +70,15 @@ pub const Host = extern struct {
         mode: u8,
         status_out: *u8,
     ) callconv(.c) ?*anyopaque,
+    read_input: *const fn (
+        ctx: ?*anyopaque,
+        prompt_ptr: [*]const u8,
+        prompt_len: usize,
+        password: u8,
+        out_buf: [*]u8,
+        out_cap: usize,
+        out_len: *usize,
+    ) callconv(.c) u8,
     argc: usize = 0,
     argv: ?[*]const [*:0]const u8 = null,
     envp: ?[*:null]const ?[*:0]const u8 = null,
@@ -158,6 +174,126 @@ pub fn display(mime: []const u8, data: []const u8) void {
     flush();
     const h = host orelse return;
     h.display_data(h.ctx, mime.ptr, mime.len, data.ptr, data.len);
+}
+
+/// Render an HTML snippet in the notebook (`text/html`).
+pub fn displayHtml(html: []const u8) void {
+    display("text/html", html);
+}
+
+/// Format and render an HTML snippet in the notebook (`text/html`).
+pub fn displayHtmlFmt(comptime fmt: []const u8, args: anytype) void {
+    var stack_buf: [2048]u8 = undefined;
+    if (std.fmt.bufPrint(&stack_buf, fmt, args)) |slice| {
+        displayHtml(slice);
+        return;
+    } else |_| {}
+
+    const alloc = std.heap.page_allocator;
+    const heap_slice = std.fmt.allocPrint(alloc, fmt, args) catch return;
+    defer alloc.free(heap_slice);
+    displayHtml(heap_slice);
+}
+
+/// Render Markdown in the notebook (`text/markdown`).
+pub fn displayMarkdown(md: []const u8) void {
+    display("text/markdown", md);
+}
+
+/// Format and render Markdown in the notebook (`text/markdown`).
+pub fn displayMarkdownFmt(comptime fmt: []const u8, args: anytype) void {
+    var stack_buf: [2048]u8 = undefined;
+    if (std.fmt.bufPrint(&stack_buf, fmt, args)) |slice| {
+        displayMarkdown(slice);
+        return;
+    } else |_| {}
+
+    const alloc = std.heap.page_allocator;
+    const heap_slice = std.fmt.allocPrint(alloc, fmt, args) catch return;
+    defer alloc.free(heap_slice);
+    displayMarkdown(heap_slice);
+}
+
+/// Render inline SVG vector graphics (`image/svg+xml`).
+pub fn displaySvg(svg: []const u8) void {
+    display("image/svg+xml", svg);
+}
+
+/// Render a JSON payload in Jupyter's interactive JSON viewer (`application/json`).
+pub fn displayJson(json_bytes: []const u8) void {
+    display("application/json", json_bytes);
+}
+
+/// Render LaTeX math (`text/latex`).
+pub fn displayLatex(tex: []const u8) void {
+    display("text/latex", tex);
+}
+
+/// Render plain text as a rich display block (`text/plain`).
+pub fn displayText(text: []const u8) void {
+    display("text/plain", text);
+}
+
+/// Render a base64-encoded PNG image (`image/png`).
+pub fn displayPngBase64(b64: []const u8) void {
+    display("image/png", b64);
+}
+
+/// Base64-encode raw PNG bytes and display them inline (`image/png`).
+pub fn displayPng(raw_png_bytes: []const u8) void {
+    const encoder = std.base64.standard.Encoder;
+    const encoded_len = encoder.calcSize(raw_png_bytes.len);
+
+    var stack_buf: [8192]u8 = undefined;
+    if (encoded_len <= stack_buf.len) {
+        const encoded = encoder.encode(stack_buf[0..encoded_len], raw_png_bytes);
+        display("image/png", encoded);
+        return;
+    }
+
+    const alloc = std.heap.page_allocator;
+    const heap_buf = alloc.alloc(u8, encoded_len) catch return;
+    defer alloc.free(heap_buf);
+    const encoded = encoder.encode(heap_buf, raw_png_bytes);
+    display("image/png", encoded);
+}
+
+pub const InputError = error{
+    NoHost,
+    StdinNotAllowed,
+    Interrupted,
+    BufferTooSmall,
+};
+
+fn readInputImpl(buf: []u8, prompt: []const u8, password: bool) InputError![]const u8 {
+    flush();
+    const h = host orelse return error.NoHost;
+    var out_len: usize = 0;
+    const rc = h.read_input(
+        h.ctx,
+        prompt.ptr,
+        prompt.len,
+        @intFromBool(password),
+        buf.ptr,
+        buf.len,
+        &out_len,
+    );
+    return switch (rc) {
+        @intFromEnum(InputStatus.ok) => buf[0..@min(out_len, buf.len)],
+        @intFromEnum(InputStatus.interrupted) => error.Interrupted,
+        @intFromEnum(InputStatus.buffer_too_small) => error.BufferTooSmall,
+        else => error.StdinNotAllowed,
+    };
+}
+
+/// Prompt the Jupyter user for a line of text over the `stdin` channel (`input_request`).
+pub fn input(buf: []u8, prompt: []const u8) InputError![]const u8 {
+    return readInputImpl(buf, prompt, false);
+}
+
+/// Prompt the Jupyter user for a masked password over the `stdin` channel (`input_request`).
+pub fn inputPassword(buf: []u8, prompt: []const u8) InputError![]const u8 {
+    return readInputImpl(buf, prompt, true);
 }
 
 /// Emit raw `text/plain` as a Jupyter `execute_result` (`Out[N]: ...`).
@@ -447,6 +583,10 @@ test "kernel_rt buffers stdout, formats show(), and handles slot modes" {
     const MockHost = struct {
         out: [256]u8 = undefined,
         out_len: usize = 0,
+        last_mime: [64]u8 = undefined,
+        last_mime_len: usize = 0,
+        last_disp: [256]u8 = undefined,
+        last_disp_len: usize = 0,
         shown: [256]u8 = undefined,
         shown_len: usize = 0,
         err_name: [64]u8 = undefined,
@@ -462,7 +602,35 @@ test "kernel_rt buffers stdout, formats show(), and handles slot modes" {
             self.out_len += len;
         }
 
-        fn onDisplay(_: ?*anyopaque, _: [*]const u8, _: usize, _: [*]const u8, _: usize) callconv(.c) void {}
+        fn onDisplay(
+            ctx: ?*anyopaque,
+            mime_ptr: [*]const u8,
+            mime_len: usize,
+            data_ptr: [*]const u8,
+            data_len: usize,
+        ) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(self.last_mime[0..mime_len], mime_ptr[0..mime_len]);
+            self.last_mime_len = mime_len;
+            @memcpy(self.last_disp[0..data_len], data_ptr[0..data_len]);
+            self.last_disp_len = data_len;
+        }
+
+        fn onReadInput(
+            _: ?*anyopaque,
+            _: [*]const u8,
+            _: usize,
+            password: u8,
+            out_buf: [*]u8,
+            out_cap: usize,
+            out_len: *usize,
+        ) callconv(.c) u8 {
+            const reply = if (password != 0) "secret" else "Alice";
+            if (reply.len > out_cap) return @intFromEnum(InputStatus.buffer_too_small);
+            @memcpy(out_buf[0..reply.len], reply);
+            out_len.* = reply.len;
+            return @intFromEnum(InputStatus.ok);
+        }
 
         fn onShow(ctx: ?*anyopaque, ptr: [*]const u8, len: usize) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -524,6 +692,7 @@ test "kernel_rt buffers stdout, formats show(), and handles slot modes" {
         .show_result = MockHost.onShow,
         .report_error = MockHost.onError,
         .get_slot = MockHost.onSlot,
+        .read_input = MockHost.onReadInput,
     };
 
     beginCell(&h);
@@ -542,6 +711,21 @@ test "kernel_rt buffers stdout, formats show(), and handles slot modes" {
     show("hi");
     try std.testing.expectEqualStrings("\"hi\"", mock.shown[0..mock.shown_len]);
     show({}); // void does not overwrite
+
+    displayHtmlFmt("<b>{d}</b>", .{7});
+    try std.testing.expectEqualStrings("text/html", mock.last_mime[0..mock.last_mime_len]);
+    try std.testing.expectEqualStrings("<b>7</b>", mock.last_disp[0..mock.last_disp_len]);
+
+    const png_magic = "\x89PNG\r\n\x1a\n";
+    displayPng(png_magic);
+    try std.testing.expectEqualStrings("image/png", mock.last_mime[0..mock.last_mime_len]);
+    try std.testing.expectEqualStrings("iVBORw0KGgo=", mock.last_disp[0..mock.last_disp_len]);
+
+    var in_buf: [32]u8 = undefined;
+    const name = try input(&in_buf, "Name: ");
+    try std.testing.expectEqualStrings("Alice", name);
+    const pw = try inputPassword(&in_buf, "Pass: ");
+    try std.testing.expectEqualStrings("secret", pw);
 
     reportError("Boom");
     endCell();

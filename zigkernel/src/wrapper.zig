@@ -216,11 +216,31 @@ pub fn wrapCellForMode(gpa: std.mem.Allocator, code: []const u8, include_rt: boo
 
 /// Determine Jupyter `is_complete_request` status using `std.zig.Tokenizer` and `std.zig.Ast`.
 pub fn classifyCompletenessAst(gpa: std.mem.Allocator, code: []const u8) !CompletenessResult {
-    // Magics (`%vars`, `%reset`) are complete even with leading/trailing `//` comment lines.
-    var line_it = std.mem.splitScalar(u8, code, '\n');
-    while (line_it.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
+    // Magics (`%vars`, `%reset`, `%time`, `%flags`, `%fmt`, `%%release`, `%%time`, `%%fmt`)
+    var pos: usize = 0;
+    while (pos < code.len) {
+        const nl = std.mem.indexOfScalarPos(u8, code, pos, '\n') orelse code.len;
+        const next_pos = if (nl < code.len) nl + 1 else code.len;
+        const line = std.mem.trim(u8, code[pos..nl], " \t\r");
+        if (line.len == 0 or std.mem.startsWith(u8, line, "//")) {
+            pos = next_pos;
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "%%")) {
+            // Skip any stacked `%%...` header lines; if no body yet, ask console for more lines.
+            var body_pos = next_pos;
+            while (body_pos < code.len) {
+                const b_nl = std.mem.indexOfScalarPos(u8, code, body_pos, '\n') orelse code.len;
+                const b_next = if (b_nl < code.len) b_nl + 1 else code.len;
+                const b_line = std.mem.trim(u8, code[body_pos..b_nl], " \t\r");
+                if (b_line.len == 0 or std.mem.startsWith(u8, b_line, "//") or std.mem.startsWith(u8, b_line, "%%")) {
+                    body_pos = b_next;
+                    continue;
+                }
+                return classifyCompletenessAst(gpa, code[body_pos..]);
+            }
+            return .{ .status = "incomplete", .indent = "" };
+        }
         if (line[0] == '%') return .{ .status = "complete", .indent = "" };
         break;
     }
@@ -333,9 +353,14 @@ pub fn remapLine(
                 }
             }
             if (base_match) |bm| {
-                // Only treat as standalone `cell.zig:` if not preceded by a path char
+                // Only treat as standalone `cell.zig:` (or `release/cell.zig:`) if at token boundary
                 if (bm == 0 or line[bm - 1] == ' ' or line[bm - 1] == '(' or line[bm - 1] == '\t') {
                     break :blk .{ bm, "cell.zig:".len, true };
+                }
+                if (bm >= 8 and std.mem.eql(u8, line[bm - 8 .. bm], "release/") and
+                    (bm == 8 or line[bm - 9] == ' ' or line[bm - 9] == '(' or line[bm - 9] == '\t'))
+                {
+                    break :blk .{ bm - 8, "release/cell.zig:".len, true };
                 }
                 // Copy up past this occurrence to avoid infinite loop
                 try out.writer.writeAll(line[pos .. bm + 1]);

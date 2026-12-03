@@ -45,6 +45,29 @@ pub const ResultSink = struct {
     }
 };
 
+pub const InputReplyData = union(enum) {
+    ok: []u8,
+    not_allowed,
+    interrupted,
+
+    pub fn deinit(self: *InputReplyData, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .ok => |buf| gpa.free(buf),
+            .not_allowed, .interrupted => {},
+        }
+        self.* = .not_allowed;
+    }
+};
+
+pub const InputSink = struct {
+    ctx: *anyopaque,
+    on_input: *const fn (ctx: *anyopaque, prompt: []const u8, password: bool) InputReplyData,
+
+    pub fn request(self: InputSink, prompt: []const u8, password: bool) InputReplyData {
+        return self.on_input(self.ctx, prompt, password);
+    }
+};
+
 const FrameTag = enum(u8) {
     hello = 1,
     run = 2,
@@ -55,6 +78,8 @@ const FrameTag = enum(u8) {
     execute_result = 7,
     clear_slots = 8,
     delete_slot = 9,
+    input_request = 10,
+    input_reply = 11,
 
     fn fromByte(b: u8) ?FrameTag {
         return switch (b) {
@@ -67,6 +92,8 @@ const FrameTag = enum(u8) {
             7 => .execute_result,
             8 => .clear_slots,
             9 => .delete_slot,
+            10 => .input_request,
+            11 => .input_reply,
             else => null,
         };
     }
@@ -315,6 +342,7 @@ const WorkerContext = struct {
     gpa: std.mem.Allocator,
     io: Io,
     stream: net.Stream,
+    stream_reader: *Io.Reader,
     slots: SlotStore,
     reported_error: std.ArrayList(u8) = .empty,
 
@@ -382,6 +410,47 @@ const WorkerContext = struct {
         };
         return self.slots.getOrCreateWithMode(name_ptr[0..name_len], size, alignment, type_hash, mode, status_out);
     }
+
+    fn onReadInput(
+        ctx_ptr: ?*anyopaque,
+        prompt_ptr: [*]const u8,
+        prompt_len: usize,
+        password: u8,
+        out_buf: [*]u8,
+        out_cap: usize,
+        out_len: *usize,
+    ) callconv(.c) u8 {
+        const self: *WorkerContext = @ptrCast(@alignCast(ctx_ptr orelse return @intFromEnum(kernel_rt.InputStatus.not_allowed)));
+        const req_buf = self.gpa.alloc(u8, 1 + prompt_len) catch return @intFromEnum(kernel_rt.InputStatus.not_allowed);
+        defer self.gpa.free(req_buf);
+        req_buf[0] = password;
+        if (prompt_len > 0) @memcpy(req_buf[1..], prompt_ptr[0..prompt_len]);
+
+        writeFrame(self.stream, self.io, .input_request, req_buf) catch {
+            return @intFromEnum(kernel_rt.InputStatus.interrupted);
+        };
+
+        var reply = readFrame(self.gpa, self.stream_reader, 1024 * 1024) catch {
+            return @intFromEnum(kernel_rt.InputStatus.interrupted);
+        };
+        defer reply.deinit(self.gpa);
+
+        if (reply.tag != .input_reply or reply.payload.len < 1) {
+            return @intFromEnum(kernel_rt.InputStatus.not_allowed);
+        }
+        const status = reply.payload[0];
+        if (status != @intFromEnum(kernel_rt.InputStatus.ok)) {
+            return status;
+        }
+        const val = reply.payload[1..];
+        if (val.len > out_cap) {
+            out_len.* = val.len;
+            return @intFromEnum(kernel_rt.InputStatus.buffer_too_small);
+        }
+        if (val.len > 0) @memcpy(out_buf[0..val.len], val);
+        out_len.* = val.len;
+        return @intFromEnum(kernel_rt.InputStatus.ok);
+    }
 };
 
 const c_stdio = struct {
@@ -435,6 +504,7 @@ pub fn runWorkerMain(init: std.process.Init, port: u16, token: []const u8) !void
         .gpa = gpa,
         .io = io,
         .stream = stream,
+        .stream_reader = &stream_reader.interface,
         .slots = SlotStore.init(gpa),
     };
     defer {
@@ -460,6 +530,7 @@ pub fn runWorkerMain(init: std.process.Init, port: u16, token: []const u8) !void
         .show_result = WorkerContext.onShowResult,
         .report_error = WorkerContext.onReportError,
         .get_slot = WorkerContext.onGetSlot,
+        .read_input = WorkerContext.onReadInput,
         .argc = if (builtin.os.tag != .windows) args_vec.len else 0,
         .argv = if (builtin.os.tag != .windows and args_vec.len > 0) args_vec.ptr else null,
         .envp = if (builtin.os.tag != .windows) env_slice.ptr else null,
@@ -917,6 +988,7 @@ pub const WorkerSupervisor = struct {
         sink: ?StreamSink,
         display_sink: ?DisplaySink,
         result_sink: ?ResultSink,
+        input_sink: ?InputSink,
     ) !WorkerOutcome {
         const w = self.ensureWorker() catch |err| {
             return .{ .err = try makeSimpleError(self.gpa, "WorkerError", "Failed to start worker process", err) };
@@ -966,6 +1038,42 @@ pub const WorkerSupervisor = struct {
                 },
                 .execute_result => {
                     if (result_sink) |rs| rs.emit(frame.payload);
+                },
+                .input_request => {
+                    const password = frame.payload.len >= 1 and frame.payload[0] != 0;
+                    const prompt = if (frame.payload.len > 1) frame.payload[1..] else "";
+                    if (input_sink) |isink| {
+                        var resp = isink.request(prompt, password);
+                        defer resp.deinit(self.gpa);
+                        switch (resp) {
+                            .ok => |val| {
+                                const reply_buf = try self.gpa.alloc(u8, 1 + val.len);
+                                defer self.gpa.free(reply_buf);
+                                reply_buf[0] = @intFromEnum(kernel_rt.InputStatus.ok);
+                                if (val.len > 0) @memcpy(reply_buf[1..], val);
+                                writeFrame(w.stream, self.io, .input_reply, reply_buf) catch {
+                                    return self.handleWorkerCrash(w);
+                                };
+                            },
+                            .not_allowed => {
+                                const r = [_]u8{@intFromEnum(kernel_rt.InputStatus.not_allowed)};
+                                writeFrame(w.stream, self.io, .input_reply, &r) catch {
+                                    return self.handleWorkerCrash(w);
+                                };
+                            },
+                            .interrupted => {
+                                const r = [_]u8{@intFromEnum(kernel_rt.InputStatus.interrupted)};
+                                writeFrame(w.stream, self.io, .input_reply, &r) catch {
+                                    return self.handleWorkerCrash(w);
+                                };
+                            },
+                        }
+                    } else {
+                        const r = [_]u8{@intFromEnum(kernel_rt.InputStatus.not_allowed)};
+                        writeFrame(w.stream, self.io, .input_reply, &r) catch {
+                            return self.handleWorkerCrash(w);
+                        };
+                    }
                 },
                 .done => {
                     // Wait until both stdout and stderr pipe pumps observe this cell's fence!
@@ -1271,12 +1379,23 @@ fn remapChunk(
         const mapped = try wrapper.remapLine(gpa, line, cell_src_path, header_lines);
         defer gpa.free(mapped);
         if (dir_prefix) |dp| {
+            const rel_prefix = try std.fmt.allocPrint(gpa, "{s}release/", .{dp});
+            defer gpa.free(rel_prefix);
             var pos: usize = 0;
-            while (std.mem.indexOfPos(u8, mapped, pos, dp)) |idx| {
-                try out.writer.writeAll(mapped[pos..idx]);
-                pos = idx + dp.len;
+            while (pos < mapped.len) {
+                const rel_idx = std.mem.indexOfPos(u8, mapped, pos, rel_prefix);
+                const dir_idx = std.mem.indexOfPos(u8, mapped, pos, dp);
+                if (rel_idx != null and (dir_idx == null or rel_idx.? <= dir_idx.?)) {
+                    try out.writer.writeAll(mapped[pos..rel_idx.?]);
+                    pos = rel_idx.? + rel_prefix.len;
+                } else if (dir_idx) |idx| {
+                    try out.writer.writeAll(mapped[pos..idx]);
+                    pos = idx + dp.len;
+                } else {
+                    try out.writer.writeAll(mapped[pos..]);
+                    break;
+                }
             }
-            try out.writer.writeAll(mapped[pos..]);
         } else {
             try out.writer.writeAll(mapped);
         }

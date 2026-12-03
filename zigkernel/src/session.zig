@@ -16,6 +16,7 @@
 const std = @import("std");
 const Io = std.Io;
 const wrapper = @import("wrapper.zig");
+const compiler = @import("compiler.zig");
 
 pub const initial_prelude_source =
     \\pub const std = @import("std");
@@ -135,6 +136,10 @@ pub const PreparedCell = union(enum) {
     empty,
     magic_reset,
     magic_vars: []u8,
+    magic_time_last,
+    magic_flags: []u8,
+    magic_fmt: ?[]u8,
+    magic_error: wrapper.RemappedDiagnostics,
     stale_error: wrapper.RemappedDiagnostics,
     compile: struct {
         kind: CellKind,
@@ -142,12 +147,17 @@ pub const PreparedCell = union(enum) {
         prelude_source: []u8,
         header_lines: usize,
         staged: StagedTransaction,
+        want_time: bool = false,
+        release_mode: ?compiler.OptimizeMode = null,
     },
 
     pub fn deinit(self: *PreparedCell, gpa: std.mem.Allocator) void {
         switch (self.*) {
-            .empty, .magic_reset => {},
+            .empty, .magic_reset, .magic_time_last => {},
             .magic_vars => |s| gpa.free(s),
+            .magic_flags => |s| gpa.free(s),
+            .magic_fmt => |opt| if (opt) |s| gpa.free(s),
+            .magic_error => |*d| d.deinit(gpa),
             .stale_error => |*d| d.deinit(gpa),
             .compile => |*c| {
                 gpa.free(c.cell_source);
@@ -255,19 +265,77 @@ pub const SessionState = struct {
         return renderPrelude(gpa, self.decls.items, self.vars.items);
     }
 
+    /// Render only user-authored declarations in `prelude.zig` for `%fmt`.
+    pub fn renderUserDeclsForFormat(self: *const SessionState, gpa: std.mem.Allocator) ![]u8 {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        for (self.decls.items) |d| {
+            try out.writer.writeAll(d.source);
+            if (d.source.len == 0 or d.source[d.source.len - 1] != '\n') {
+                try out.writer.writeByte('\n');
+            }
+        }
+        return out.toOwnedSlice();
+    }
+
     /// Analyze, classify, and prepare a Jupyter cell against the current session state.
     pub fn prepareCell(self: *const SessionState, code: []const u8) !PreparedCell {
         const gpa = self.gpa;
         const trimmed = std.mem.trim(u8, code, " \t\r\n");
         if (trimmed.len == 0) return .empty;
 
-        // 1. Session magics (`%reset`, `%vars`) — allows leading/trailing blank & `//` comment lines
-        if (extractMagicCommand(code)) |magic| {
-            if (std.mem.eql(u8, magic, "%reset")) return .magic_reset;
-            if (std.mem.eql(u8, magic, "%vars")) {
-                return .{ .magic_vars = try self.formatVarsReport(gpa) };
-            }
+        // 1. Parse line & cell magics (`%reset`, `%vars`, `%time`, `%%time`, `%%release`, `%flags`, `%fmt`, `%%fmt`)
+        var dir = try parseCellDirectives(gpa, code);
+        defer dir.deinit(gpa);
+
+        switch (dir) {
+            .magic_reset => return .magic_reset,
+            .magic_vars => return .{ .magic_vars = try self.formatVarsReport(gpa) },
+            .magic_time_last => return .magic_time_last,
+            .magic_flags => |args| {
+                const moved = args;
+                dir = .none;
+                return .{ .magic_flags = moved };
+            },
+            .magic_fmt => |opt_src| {
+                const moved = opt_src;
+                dir = .none;
+                return .{ .magic_fmt = moved };
+            },
+            .magic_error => |msg| {
+                return .{ .magic_error = try makeMagicError(gpa, msg) };
+            },
+            .none, .compile_code => {},
         }
+
+        const effective_code: []const u8 = switch (dir) {
+            .compile_code => |cc| cc.inner_code,
+            else => code,
+        };
+        const want_time: bool = switch (dir) {
+            .compile_code => |cc| cc.want_time,
+            else => false,
+        };
+        const release_mode: ?compiler.OptimizeMode = switch (dir) {
+            .compile_code => |cc| cc.release_mode,
+            else => null,
+        };
+
+        var prepared = try self.prepareZigCode(effective_code);
+        switch (prepared) {
+            .compile => |*c| {
+                c.want_time = want_time;
+                c.release_mode = release_mode;
+            },
+            else => {},
+        }
+        return prepared;
+    }
+
+    fn prepareZigCode(self: *const SessionState, code: []const u8) !PreparedCell {
+        const gpa = self.gpa;
+        const trimmed = std.mem.trim(u8, code, " \t\r\n");
+        if (trimmed.len == 0) return .empty;
 
         const code_z = try gpa.dupeSentinel(u8, code, 0);
         defer gpa.free(code_z);
@@ -1182,6 +1250,240 @@ fn checkStaleVarUsage(
     return null;
 }
 
+const CellDirective = union(enum) {
+    none,
+    magic_reset,
+    magic_vars,
+    magic_time_last,
+    magic_flags: []u8,
+    magic_fmt: ?[]u8,
+    magic_error: []u8,
+    compile_code: struct {
+        inner_code: []u8,
+        want_time: bool,
+        release_mode: ?compiler.OptimizeMode,
+    },
+
+    fn deinit(self: *CellDirective, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .none, .magic_reset, .magic_vars, .magic_time_last => {},
+            .magic_flags => |s| gpa.free(s),
+            .magic_fmt => |opt| if (opt) |s| gpa.free(s),
+            .magic_error => |s| gpa.free(s),
+            .compile_code => |c| gpa.free(c.inner_code),
+        }
+        self.* = .none;
+    }
+};
+
+fn makeMagicError(gpa: std.mem.Allocator, msg: []const u8) !wrapper.RemappedDiagnostics {
+    const ename = try gpa.dupe(u8, "MagicError");
+    errdefer gpa.free(ename);
+    const evalue = try gpa.dupe(u8, msg);
+    errdefer gpa.free(evalue);
+    const tb = try gpa.alloc([]u8, 1);
+    errdefer gpa.free(tb);
+    tb[0] = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ ename, evalue });
+    return .{ .ename = ename, .evalue = evalue, .traceback = tb };
+}
+
+fn stripInlineComment(s: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, s, "//")) |idx| {
+        return std.mem.trim(u8, s[0..idx], " \t\r");
+    }
+    return std.mem.trim(u8, s, " \t\r");
+}
+
+fn hasNonCommentCode(slice: []const u8) bool {
+    var it = std.mem.splitScalar(u8, slice, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len > 0 and !std.mem.startsWith(u8, line, "//")) return true;
+    }
+    return false;
+}
+
+fn buildPreservedLineCode(gpa: std.mem.Allocator, leading_newlines: usize, tail: []const u8) ![]u8 {
+    const buf = try gpa.alloc(u8, leading_newlines + tail.len);
+    @memset(buf[0..leading_newlines], '\n');
+    if (tail.len > 0) @memcpy(buf[leading_newlines..], tail);
+    return buf;
+}
+
+fn parseCellDirectives(gpa: std.mem.Allocator, code: []const u8) !CellDirective {
+    // Locate first non-blank, non-`//` line while tracking exact line index and byte bounds.
+    var pos: usize = 0;
+    var line_idx: usize = 0;
+    while (pos < code.len) {
+        const nl = std.mem.indexOfScalarPos(u8, code, pos, '\n') orelse code.len;
+        const next_pos = if (nl < code.len) nl + 1 else code.len;
+        const trimmed = std.mem.trim(u8, code[pos..nl], " \t\r");
+        if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "//")) {
+            pos = next_pos;
+            line_idx += 1;
+            continue;
+        }
+        if (trimmed[0] != '%') return .none;
+
+        // Cell magic(s): `%%time`, `%%release [fast|safe|small]`, `%%fmt` (stackable!)
+        if (std.mem.startsWith(u8, trimmed, "%%")) {
+            var want_time = false;
+            var want_fmt = false;
+            var release_mode: ?compiler.OptimizeMode = null;
+
+            var cur_pos = pos;
+            var cur_line = line_idx;
+            var body_start = next_pos;
+            var body_line_idx = line_idx + 1;
+
+            while (cur_pos < code.len) {
+                const c_nl = std.mem.indexOfScalarPos(u8, code, cur_pos, '\n') orelse code.len;
+                const c_next = if (c_nl < code.len) c_nl + 1 else code.len;
+                const c_trim = std.mem.trim(u8, code[cur_pos..c_nl], " \t\r");
+
+                if (c_trim.len == 0 or std.mem.startsWith(u8, c_trim, "//")) {
+                    cur_pos = c_next;
+                    cur_line += 1;
+                    continue;
+                }
+                if (!std.mem.startsWith(u8, c_trim, "%%")) break;
+
+                const clean = stripInlineComment(c_trim);
+                var tok_it = std.mem.tokenizeAny(u8, clean, " \t");
+                const cmd = tok_it.next() orelse break;
+
+                if (std.mem.eql(u8, cmd, "%%time")) {
+                    if (tok_it.next() != null) {
+                        return .{ .magic_error = try gpa.dupe(u8, "Usage: %%time (takes no arguments on the directive line)") };
+                    }
+                    want_time = true;
+                } else if (std.mem.eql(u8, cmd, "%%release")) {
+                    const arg = tok_it.next();
+                    if (tok_it.next() != null) {
+                        return .{ .magic_error = try gpa.dupe(u8, "Usage: %%release [fast|safe|small]") };
+                    }
+                    if (arg) |mode_str| {
+                        const mode = compiler.OptimizeMode.parse(mode_str) orelse {
+                            return .{ .magic_error = try std.fmt.allocPrint(
+                                gpa,
+                                "Invalid %%release mode '{s}'. Expected: fast, safe, small, or debug.",
+                                .{mode_str},
+                            ) };
+                        };
+                        release_mode = mode;
+                    } else {
+                        release_mode = .fast;
+                    }
+                } else if (std.mem.eql(u8, cmd, "%%fmt")) {
+                    if (tok_it.next() != null) {
+                        return .{ .magic_error = try gpa.dupe(u8, "Usage: %%fmt (formats the Zig code in this cell)") };
+                    }
+                    want_fmt = true;
+                } else {
+                    return .{ .magic_error = try std.fmt.allocPrint(
+                        gpa,
+                        "Unknown cell magic '{s}'. Supported: %%time, %%release [fast|safe|small], %%fmt.",
+                        .{cmd},
+                    ) };
+                }
+
+                body_start = c_next;
+                body_line_idx = cur_line + 1;
+                cur_pos = c_next;
+                cur_line += 1;
+            }
+
+            const tail = code[body_start..];
+            if (want_fmt) {
+                return .{ .magic_fmt = try gpa.dupe(u8, tail) };
+            }
+            return .{
+                .compile_code = .{
+                    .inner_code = try buildPreservedLineCode(gpa, body_line_idx, tail),
+                    .want_time = want_time,
+                    .release_mode = release_mode,
+                },
+            };
+        }
+
+        // Single-`%` line magic: `%reset`, `%vars`, `%time [code]`, `%flags [args]`, `%fmt [code]`
+        const space_idx = std.mem.indexOfAny(u8, trimmed, " \t");
+        const cmd = if (space_idx) |si| trimmed[0..si] else trimmed;
+        const raw_rest = if (space_idx) |si| std.mem.trim(u8, trimmed[si..], " \t\r") else "";
+        const clean_rest = stripInlineComment(raw_rest);
+        const after_line = code[next_pos..];
+        const more_code = hasNonCommentCode(after_line);
+
+        if (std.mem.eql(u8, cmd, "%reset")) {
+            if (clean_rest.len > 0 or more_code) {
+                return .{ .magic_error = try gpa.dupe(u8, "Usage: %reset (must be the only statement in the cell)") };
+            }
+            return .magic_reset;
+        }
+        if (std.mem.eql(u8, cmd, "%vars")) {
+            if (clean_rest.len > 0 or more_code) {
+                return .{ .magic_error = try gpa.dupe(u8, "Usage: %vars (must be the only statement in the cell)") };
+            }
+            return .magic_vars;
+        }
+        if (std.mem.eql(u8, cmd, "%flags")) {
+            if (more_code) {
+                return .{ .magic_error = try gpa.dupe(u8, "Usage: %flags [--reset | -Doptimize=... | -freference-trace[=N] | -Dcpu=...]") };
+            }
+            return .{ .magic_flags = try gpa.dupe(u8, clean_rest) };
+        }
+        if (std.mem.eql(u8, cmd, "%time")) {
+            if (clean_rest.len == 0 and !more_code) {
+                return .magic_time_last;
+            }
+            if (raw_rest.len > 0) {
+                var inner: Io.Writer.Allocating = .init(gpa);
+                defer inner.deinit();
+                for (0..line_idx) |_| try inner.writer.writeByte('\n');
+                try inner.writer.writeAll(raw_rest);
+                if (after_line.len > 0) {
+                    try inner.writer.writeByte('\n');
+                    try inner.writer.writeAll(after_line);
+                }
+                return .{
+                    .compile_code = .{
+                        .inner_code = try inner.toOwnedSlice(),
+                        .want_time = true,
+                        .release_mode = null,
+                    },
+                };
+            }
+            return .{
+                .compile_code = .{
+                    .inner_code = try buildPreservedLineCode(gpa, line_idx + 1, after_line),
+                    .want_time = true,
+                    .release_mode = null,
+                },
+            };
+        }
+        if (std.mem.eql(u8, cmd, "%fmt")) {
+            if (clean_rest.len == 0 and !more_code) {
+                return .{ .magic_fmt = null };
+            }
+            if (raw_rest.len > 0) {
+                if (more_code) {
+                    const combined = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ raw_rest, after_line });
+                    return .{ .magic_fmt = combined };
+                }
+                return .{ .magic_fmt = try gpa.dupe(u8, raw_rest) };
+            }
+            return .{ .magic_fmt = try gpa.dupe(u8, after_line) };
+        }
+
+        return .{ .magic_error = try std.fmt.allocPrint(
+            gpa,
+            "Unknown magic '{s}'. Supported: %vars, %reset, %time, %%time, %%release [fast|safe|small], %flags, %fmt, %%fmt.",
+            .{cmd},
+        ) };
+    }
+    return .none;
+}
+
 /// Extract a single magic directive (`%reset`, `%vars`, ...) ignoring blank and `//` comment lines.
 pub fn extractMagicCommand(code: []const u8) ?[]const u8 {
     var found: ?[]const u8 = null;
@@ -1426,23 +1728,22 @@ pub fn maybeWrapTrailingExpression(gpa: std.mem.Allocator, body: []const u8) ![]
     var paren: i32 = 0;
     var bracket: i32 = 0;
     for (tokens.items, 0..) |t, idx| {
-        if (brace == 0 and paren == 0 and bracket == 0) {
-            if (t.tag == .semicolon) {
-                expr_start_tok = idx + 1;
-            } else if (t.tag == .r_brace and idx + 1 < tokens.items.len) {
-                const next_tag = tokens.items[idx + 1].tag;
-                // Only treat `}` as a statement boundary if NOT followed by an expression continuation
-                // (e.g. `Point{ .x = 3 }`, `.field`, `+`, `else`, `catch`, `orelse`, `;`).
-                const continues = switch (next_tag) {
-                    .period, .plus, .minus, .asterisk, .slash, .keyword_else, .keyword_catch, .keyword_orelse, .equal_equal, .bang_equal, .angle_bracket_left, .angle_bracket_right, .r_paren, .r_bracket, .comma => true,
-                    else => false,
-                };
-                if (!continues) {
-                    expr_start_tok = idx + 1;
-                }
-            }
+        if (brace == 0 and paren == 0 and bracket == 0 and t.tag == .semicolon) {
+            expr_start_tok = idx + 1;
         }
         updateDepth(t.tag, &brace, &paren, &bracket);
+        if (t.tag == .r_brace and brace == 0 and paren == 0 and bracket == 0 and idx + 1 < tokens.items.len) {
+            const next_tag = tokens.items[idx + 1].tag;
+            // Only treat `}` as a statement boundary if NOT followed by an expression continuation
+            // (e.g. `Point{ .x = 3 }`, `.field`, `+`, `else`, `catch`, `orelse`, `;`).
+            const continues = switch (next_tag) {
+                .period, .plus, .minus, .asterisk, .slash, .keyword_else, .keyword_catch, .keyword_orelse, .equal_equal, .bang_equal, .angle_bracket_left, .angle_bracket_right, .r_paren, .r_bracket, .comma => true,
+                else => false,
+            };
+            if (!continues) {
+                expr_start_tok = idx + 1;
+            }
+        }
     }
     if (brace != 0 or paren != 0 or bracket != 0) return gpa.dupe(u8, body);
     if (expr_start_tok >= tokens.items.len) return gpa.dupe(u8, body);
@@ -1616,6 +1917,10 @@ test "maybeWrapTrailingExpression wraps bare expressions and leaves incomplete d
     const e5 = try maybeWrapTrailingExpression(gpa, "// leading comment\n2 + 3");
     defer gpa.free(e5);
     try std.testing.expectEqualStrings("// leading comment\nrt.show(2 + 3);", e5);
+
+    const e6 = try maybeWrapTrailingExpression(gpa, "var s: u64 = 0;\nwhile (s < 3) : (s += 1) {}\ns");
+    defer gpa.free(e6);
+    try std.testing.expectEqualStrings("var s: u64 = 0;\nwhile (s < 3) : (s += 1) {}\nrt.show(s);", e6);
 }
 
 test "magics with leading comments and comment/string-safe referencesIdentifier" {
@@ -1655,4 +1960,77 @@ test "magics with leading comments and comment/string-safe referencesIdentifier"
     var p_ok = try sess.prepareCell("// not using `p` here\n2 + 3");
     defer p_ok.deinit(gpa);
     try std.testing.expect(p_ok == .compile);
+}
+
+test "Phase 5 magics: %%release, %%time, %time, %flags, %%fmt, and preserved line numbers" {
+    const gpa = std.testing.allocator;
+    var sess = SessionState.init(gpa);
+    defer sess.deinit();
+
+    // Standalone %time -> magic_time_last
+    {
+        var p = try sess.prepareCell("// show last timings\n%time");
+        defer p.deinit(gpa);
+        try std.testing.expect(p == .magic_time_last);
+    }
+
+    // Inline %time -> compile with want_time=true and trailing expr echo
+    {
+        var p = try sess.prepareCell("%time 2 + 3");
+        defer p.deinit(gpa);
+        try std.testing.expect(p == .compile);
+        try std.testing.expect(p.compile.want_time);
+        try std.testing.expect(p.compile.release_mode == null);
+        try std.testing.expect(std.mem.indexOf(u8, p.compile.cell_source, "rt.show(2 + 3);") != null);
+    }
+
+    // Stacked %%time + %%release safe preserves exact line numbers!
+    {
+        const code =
+            \\// line 1 comment
+            \\%%time
+            \\%%release safe
+            \\const x: i32 = 42;
+            \\x + 1
+        ;
+        var p = try sess.prepareCell(code);
+        defer p.deinit(gpa);
+        try std.testing.expect(p == .compile);
+        try std.testing.expect(p.compile.want_time);
+        try std.testing.expectEqual(compiler.OptimizeMode.safe, p.compile.release_mode.?);
+        // Header is 2 lines, then 3 blank lines for lines 1..3, so `const x: i32 = 42;` is on raw line 6 (6 - 2 = user line 4)!
+        var line_num: usize = 1;
+        var it = std.mem.splitScalar(u8, p.compile.cell_source, '\n');
+        var found_line: usize = 0;
+        while (it.next()) |ln| : (line_num += 1) {
+            if (std.mem.indexOf(u8, ln, "const x: i32 = 42;") != null) {
+                found_line = line_num;
+                break;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 6), found_line);
+    }
+
+    // %flags & %%fmt & %fmt
+    {
+        var pf = try sess.prepareCell("%flags -Doptimize=fast -freference-trace=4");
+        defer pf.deinit(gpa);
+        try std.testing.expect(pf == .magic_flags);
+        try std.testing.expectEqualStrings("-Doptimize=fast -freference-trace=4", pf.magic_flags);
+
+        var pfmt = try sess.prepareCell("%%fmt\nconst a:i32=1+2;\n");
+        defer pfmt.deinit(gpa);
+        try std.testing.expect(pfmt == .magic_fmt);
+        try std.testing.expectEqualStrings("const a:i32=1+2;\n", pfmt.magic_fmt.?);
+
+        var pfmt_prelude = try sess.prepareCell("%fmt");
+        defer pfmt_prelude.deinit(gpa);
+        try std.testing.expect(pfmt_prelude == .magic_fmt);
+        try std.testing.expect(pfmt_prelude.magic_fmt == null);
+
+        var pbad = try sess.prepareCell("%%release invalid_mode\n1 + 1");
+        defer pbad.deinit(gpa);
+        try std.testing.expect(pbad == .magic_error);
+        try std.testing.expectEqualStrings("MagicError", pbad.magic_error.ename);
+    }
 }

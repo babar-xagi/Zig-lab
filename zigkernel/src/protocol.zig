@@ -86,6 +86,26 @@ pub const IsCompleteRequest = struct {
     code: []const u8 = "",
 };
 
+pub const CompleteRequest = struct {
+    code: []const u8 = "",
+    cursor_pos: usize = 0,
+};
+
+pub const InspectRequest = struct {
+    code: []const u8 = "",
+    cursor_pos: usize = 0,
+    detail_level: u8 = 0,
+};
+
+pub const InputRequest = struct {
+    prompt: []const u8 = "",
+    password: bool = false,
+};
+
+pub const InputReply = struct {
+    value: []const u8 = "",
+};
+
 pub const LanguageInfo = struct {
     name: []const u8 = "zig",
     version: []const u8 = "0.17.1",
@@ -104,12 +124,13 @@ pub const KernelInfoReply = struct {
     status: []const u8 = "ok",
     protocol_version: []const u8 = protocol_version,
     implementation: []const u8 = "zigkernel",
-    implementation_version: []const u8 = "0.4.0",
+    implementation_version: []const u8 = "0.5.0",
     language_info: LanguageInfo = .{},
-    banner: []const u8 = "ZigKernel 0.4.0 — Native Zig 0.17.1 Hot-Reload Stateful Jupyter Kernel",
+    banner: []const u8 = "ZigKernel 0.5.0 — Native Zig 0.17.1 Hot-Reload Stateful Jupyter Kernel",
     debugger: bool = false,
     help_links: []const HelpLink = &.{
         .{ .text = "Zig Documentation", .url = "https://ziglang.org/documentation/master/" },
+        .{ .text = "Zig Standard Library", .url = "https://ziglang.org/documentation/master/std/" },
     },
 };
 
@@ -169,17 +190,71 @@ pub const IsCompleteReply = struct {
     indent: []const u8 = "",
 };
 
+pub const CompleteReply = struct {
+    status: []const u8 = "ok",
+    matches: []const []const u8,
+    cursor_start: usize,
+    cursor_end: usize,
+    metadata: EmptyObject = .{},
+};
+
+/// Build a Jupyter `inspect_reply` content JSON object.
+pub fn buildInspectReplyJson(
+    gpa: std.mem.Allocator,
+    found: bool,
+    text_plain: ?[]const u8,
+) ![]u8 {
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    try jw.objectField("status");
+    try jw.write("ok");
+    try jw.objectField("found");
+    try jw.write(found);
+    try jw.objectField("data");
+    try jw.beginObject();
+    if (found) {
+        if (text_plain) |txt| {
+            try jw.objectField("text/plain");
+            try jw.write(txt);
+        }
+    }
+    try jw.endObject();
+    try jw.objectField("metadata");
+    try jw.beginObject();
+    try jw.endObject();
+    try jw.endObject();
+
+    return out.toOwnedSlice();
+}
+
 /// Build a Jupyter `display_data` content JSON object `{ "data": { <mime>: <data> }, "metadata": {}, "transient": {} }`.
+/// For JSON MIME types (`application/json`, `*+json`), valid JSON payloads are emitted as native JSON values
+/// so JupyterLab's interactive JSON viewer renders a collapsible tree instead of an escaped string.
 pub fn buildDisplayDataJson(gpa: std.mem.Allocator, mime: []const u8, data: []const u8) ![]u8 {
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
+
+    const is_json_mime = std.mem.eql(u8, mime, "application/json") or std.mem.endsWith(u8, mime, "+json");
 
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     try jw.beginObject();
     try jw.objectField("data");
     try jw.beginObject();
     try jw.objectField(mime);
-    try jw.write(data);
+    if (is_json_mime) {
+        if (std.json.parseFromSlice(std.json.Value, gpa, data, .{})) |parsed_val| {
+            var p = parsed_val;
+            defer p.deinit();
+            try jw.write(p.value);
+        } else |_| {
+            try jw.write(data);
+        }
+    } else {
+        try jw.write(data);
+    }
     try jw.endObject();
     try jw.objectField("metadata");
     try jw.beginObject();
@@ -487,4 +562,25 @@ test "UUIDv4 and UTC ISO-8601 formatters" {
     try std.testing.expectEqual(@as(u8, '-'), ts[4]);
     try std.testing.expectEqual(@as(u8, 'T'), ts[10]);
     try std.testing.expectEqual(@as(u8, 'Z'), ts[26]);
+}
+
+test "buildDisplayDataJson emits native JSON for application/json and strings for text/html" {
+    const gpa = std.testing.allocator;
+
+    const html_json = try buildDisplayDataJson(gpa, "text/html", "<b>hi</b>");
+    defer gpa.free(html_json);
+    try std.testing.expect(std.mem.indexOf(u8, html_json, "\"text/html\":\"<b>hi</b>\"") != null);
+
+    const obj_json = try buildDisplayDataJson(gpa, "application/json", "{\"a\":1,\"b\":[true,false]}");
+    defer gpa.free(obj_json);
+    try std.testing.expect(std.mem.indexOf(u8, obj_json, "\"application/json\":{\"a\":1,\"b\":[true,false]}") != null);
+
+    const insp_found = try buildInspectReplyJson(gpa, true, "Point: struct");
+    defer gpa.free(insp_found);
+    try std.testing.expect(std.mem.indexOf(u8, insp_found, "\"found\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, insp_found, "\"text/plain\":\"Point: struct\"") != null);
+
+    const insp_miss = try buildInspectReplyJson(gpa, false, null);
+    defer gpa.free(insp_miss);
+    try std.testing.expect(std.mem.indexOf(u8, insp_miss, "\"found\":false") != null);
 }

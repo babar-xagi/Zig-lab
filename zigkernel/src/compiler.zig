@@ -190,6 +190,125 @@ const initial_prelude_zig =
 ;
 const initial_cell_zig = "pub fn main() void {}\n";
 
+pub const OptimizeMode = enum {
+    debug,
+    safe,
+    fast,
+    small,
+
+    pub fn cliValue(self: OptimizeMode) []const u8 {
+        return switch (self) {
+            .debug => "debug",
+            .safe => "safe",
+            .fast => "fast",
+            .small => "small",
+        };
+    }
+
+    pub fn displayName(self: OptimizeMode) []const u8 {
+        return switch (self) {
+            .debug => "debug",
+            .safe => "release-safe",
+            .fast => "release-fast",
+            .small => "release-small",
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?OptimizeMode {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(s, "debug")) return .debug;
+        if (std.ascii.eqlIgnoreCase(s, "safe") or std.ascii.eqlIgnoreCase(s, "releasesafe")) return .safe;
+        if (std.ascii.eqlIgnoreCase(s, "fast") or std.ascii.eqlIgnoreCase(s, "releasefast")) return .fast;
+        if (std.ascii.eqlIgnoreCase(s, "small") or std.ascii.eqlIgnoreCase(s, "releasesmall")) return .small;
+        return null;
+    }
+};
+
+pub const CompilerConfig = struct {
+    optimize: OptimizeMode = .debug,
+    reference_trace: ?[]u8 = null,
+    error_limit: ?[]u8 = null,
+    cpu: ?[]u8 = null,
+
+    pub fn deinit(self: *CompilerConfig, gpa: std.mem.Allocator) void {
+        self.reset(gpa);
+    }
+
+    pub fn reset(self: *CompilerConfig, gpa: std.mem.Allocator) void {
+        if (self.reference_trace) |s| gpa.free(s);
+        if (self.error_limit) |s| gpa.free(s);
+        if (self.cpu) |s| gpa.free(s);
+        self.* = .{};
+    }
+
+    pub fn clone(self: CompilerConfig, gpa: std.mem.Allocator) !CompilerConfig {
+        const rt_copy = if (self.reference_trace) |s| try gpa.dupe(u8, s) else null;
+        errdefer if (rt_copy) |s| gpa.free(s);
+        const el_copy = if (self.error_limit) |s| try gpa.dupe(u8, s) else null;
+        errdefer if (el_copy) |s| gpa.free(s);
+        const cpu_copy = if (self.cpu) |s| try gpa.dupe(u8, s) else null;
+        return .{
+            .optimize = self.optimize,
+            .reference_trace = rt_copy,
+            .error_limit = el_copy,
+            .cpu = cpu_copy,
+        };
+    }
+
+    pub fn daemonFlagsEqual(a: CompilerConfig, b: CompilerConfig) bool {
+        return optStrEql(a.reference_trace, b.reference_trace) and
+            optStrEql(a.error_limit, b.error_limit) and
+            optStrEql(a.cpu, b.cpu);
+    }
+
+    pub fn formatReport(self: CompilerConfig, gpa: std.mem.Allocator) ![]u8 {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try out.writer.print("Compiler flags:\n  optimize: {s} (-O {s})\n", .{
+            self.optimize.displayName(),
+            self.optimize.cliValue(),
+        });
+        var any_extra = false;
+        try out.writer.writeAll("  extra:");
+        if (self.reference_trace) |s| {
+            try out.writer.print(" {s}", .{s});
+            any_extra = true;
+        }
+        if (self.error_limit) |s| {
+            try out.writer.print(" --error-limit {s}", .{s});
+            any_extra = true;
+        }
+        if (self.cpu) |s| {
+            try out.writer.print(" -Dcpu={s}", .{s});
+            any_extra = true;
+        }
+        if (!any_extra) {
+            try out.writer.writeAll(" (none)");
+        }
+        try out.writer.writeByte('\n');
+        return out.toOwnedSlice();
+    }
+};
+
+fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+pub const FlagUpdateResult = union(enum) {
+    ok: []u8,
+    err: []u8,
+
+    pub fn deinit(self: *FlagUpdateResult, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .ok => |m| gpa.free(m),
+            .err => |m| gpa.free(m),
+        }
+        self.* = .{ .ok = &.{} };
+    }
+};
+
 pub const CopyStats = struct {
     apparent_bytes: u64,
     copied_bytes: u64,
@@ -255,9 +374,32 @@ const DaemonProcess = struct {
         zig_exe: []const u8,
         session_dir: Io.Dir,
         environ_map: *const std.process.Environ.Map,
+        cfg: CompilerConfig,
     ) !*DaemonProcess {
+        var argv_list: std.ArrayList([]const u8) = .empty;
+        defer argv_list.deinit(gpa);
+        var owned_args: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned_args.items) |s| gpa.free(s);
+            owned_args.deinit(gpa);
+        }
+
+        try argv_list.appendSlice(gpa, &.{ zig_exe, "build", "-fincremental", "--listen=-", "--debounce", "2" });
+        if (cfg.reference_trace) |rt_flag| {
+            try argv_list.append(gpa, rt_flag);
+        }
+        if (cfg.error_limit) |el| {
+            try argv_list.append(gpa, "--error-limit");
+            try argv_list.append(gpa, el);
+        }
+        if (cfg.cpu) |cpu| {
+            const dcpu = try std.fmt.allocPrint(gpa, "-Dcpu={s}", .{cpu});
+            try owned_args.append(gpa, dcpu);
+            try argv_list.append(gpa, dcpu);
+        }
+
         var child = try std.process.spawn(io, .{
-            .argv = &.{ zig_exe, "build", "-fincremental", "--listen=-", "--debounce", "2" },
+            .argv = argv_list.items,
             .cwd = .{ .dir = session_dir },
             .environ_map = environ_map,
             .stdin = .pipe,
@@ -338,13 +480,20 @@ pub const CompilerDaemon = struct {
     cell_src_path: []const u8,
     loaded_dir: Io.Dir,
     loaded_dir_path: []u8,
+    release_dir_path: []u8,
+    release_cell_path: []u8,
+    release_cache_dir_path: []u8,
+    release_initialized: bool = false,
     copy_scratch: []u8,
+    config: CompilerConfig = .{},
 
     state_mutex: Io.Mutex = .init,
     stopping: std.atomic.Value(bool) = .init(false),
     interrupted: std.atomic.Value(bool) = .init(false),
     active_pid: ?std.process.Child.Id = null,
     active_pidfd: ?std.posix.fd_t = null,
+    release_pid: ?std.process.Child.Id = null,
+    release_pidfd: ?std.posix.fd_t = null,
 
     proc: ?*DaemonProcess = null,
     warmup_thread: ?std.Thread = null,
@@ -361,6 +510,12 @@ pub const CompilerDaemon = struct {
     last_build_ok: bool = false,
     last_error_text: ?[]u8 = null,
 
+    // Isolated optimized build (`%%release` / `%flags -Doptimize=fast|safe|small`) cache
+    has_last_rel_build: bool = false,
+    last_rel_hash: [32]u8 = @splat(0),
+    last_rel_so_abs_path: ?[]u8 = null,
+    last_rel_so_gen: usize = 0,
+
     pub fn init(
         gpa: std.mem.Allocator,
         io: Io,
@@ -373,6 +528,15 @@ pub const CompilerDaemon = struct {
     ) !*CompilerDaemon {
         const loaded_dir_path = try std.fs.path.join(gpa, &.{ session_dir_path, "loaded" });
         errdefer gpa.free(loaded_dir_path);
+
+        const release_dir_path = try std.fs.path.join(gpa, &.{ session_dir_path, "release" });
+        errdefer gpa.free(release_dir_path);
+
+        const release_cell_path = try std.fs.path.join(gpa, &.{ release_dir_path, "cell.zig" });
+        errdefer gpa.free(release_cell_path);
+
+        const release_cache_dir_path = try std.fs.path.join(gpa, &.{ session_dir_path, ".zig-cache-rel" });
+        errdefer gpa.free(release_cache_dir_path);
 
         try Io.Dir.cwd().createDirPath(io, loaded_dir_path);
         const loaded_dir = try Io.Dir.openDirAbsolute(io, loaded_dir_path, .{});
@@ -399,6 +563,9 @@ pub const CompilerDaemon = struct {
             .cell_src_path = cell_src_path,
             .loaded_dir = loaded_dir,
             .loaded_dir_path = loaded_dir_path,
+            .release_dir_path = release_dir_path,
+            .release_cell_path = release_cell_path,
+            .release_cache_dir_path = release_cache_dir_path,
             .copy_scratch = copy_scratch,
             .last_prelude_hash = sha256(initial_prelude_zig),
         };
@@ -434,19 +601,32 @@ pub const CompilerDaemon = struct {
         if (self.warmup_err) |m| gpa.free(m);
         if (self.latest_artifact_rel) |a| gpa.free(a);
         if (self.last_so_abs_path) |p| gpa.free(p);
+        if (self.last_rel_so_abs_path) |p| gpa.free(p);
         if (self.last_error_text) |e| gpa.free(e);
+        self.config.deinit(gpa);
 
         self.loaded_dir.close(io);
         gpa.free(self.loaded_dir_path);
+        gpa.free(self.release_dir_path);
+        gpa.free(self.release_cell_path);
+        gpa.free(self.release_cache_dir_path);
         gpa.free(self.copy_scratch);
         gpa.destroy(self);
     }
 
-    /// Interrupt an in-progress compilation immediately by killing the daemon child.
-    /// The next `buildCell` call automatically respawns a fresh daemon.
+    /// Interrupt an in-progress compilation immediately.
+    /// If an isolated `%%release` compile is active, kills ONLY that subprocess so the warm Debug daemon survives!
     pub fn interrupt(self: *CompilerDaemon) void {
         self.interrupted.store(true, .release);
-        self.killActiveProcess();
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        if (self.release_pid) |rpid| {
+            killPid(rpid, self.release_pidfd);
+            return;
+        }
+        if (self.active_pid) |pid| {
+            killPid(pid, self.active_pidfd);
+        }
     }
 
     pub fn clearInterrupt(self: *CompilerDaemon) void {
@@ -499,8 +679,41 @@ pub const CompilerDaemon = struct {
     fn killActiveProcess(self: *CompilerDaemon) void {
         self.state_mutex.lockUncancelable(self.io);
         defer self.state_mutex.unlock(self.io);
+        if (self.release_pid) |rpid| {
+            killPid(rpid, self.release_pidfd);
+        }
         if (self.active_pid) |pid| {
             killPid(pid, self.active_pidfd);
+        }
+    }
+
+    fn registerReleasePid(self: *CompilerDaemon, pid: std.process.Child.Id) void {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        self.closeReleasePidfdLocked();
+        self.release_pid = pid;
+        if (builtin.os.tag == .linux) {
+            const rc = std.os.linux.syscall2(.pidfd_open, @as(u32, @bitCast(pid)), 0);
+            if (std.os.linux.errno(rc) == .SUCCESS) self.release_pidfd = @intCast(rc);
+        }
+        if (self.stopping.load(.acquire) or self.interrupted.load(.acquire)) {
+            killPid(pid, self.release_pidfd);
+        }
+    }
+
+    fn clearReleasePid(self: *CompilerDaemon) void {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        self.closeReleasePidfdLocked();
+        self.release_pid = null;
+    }
+
+    fn closeReleasePidfdLocked(self: *CompilerDaemon) void {
+        if (builtin.os.tag == .linux) {
+            if (self.release_pidfd) |fd| {
+                _ = std.os.linux.close(fd);
+                self.release_pidfd = null;
+            }
         }
     }
 
@@ -540,6 +753,7 @@ pub const CompilerDaemon = struct {
             self.zig_exe,
             self.session_dir,
             self.environ_map,
+            self.config,
         );
         errdefer {
             self.clearActivePid();
@@ -758,6 +972,297 @@ pub const CompilerDaemon = struct {
         return self.buildCellWithPrelude(cell_source, initial_prelude_zig, header_lines);
     }
 
+    /// Inspect or update session compiler flags (`%flags`).
+    /// Only tears down the warm Debug BSP daemon if daemon-affecting flags actually changed!
+    pub fn reconfigureFlags(self: *CompilerDaemon, args_str: []const u8) !FlagUpdateResult {
+        const trimmed = std.mem.trim(u8, args_str, " \t\r\n");
+        if (trimmed.len == 0) {
+            return .{ .ok = try self.config.formatReport(self.gpa) };
+        }
+
+        var next_cfg = try self.config.clone(self.gpa);
+        errdefer next_cfg.deinit(self.gpa);
+
+        if (std.mem.eql(u8, trimmed, "--reset") or std.mem.eql(u8, trimmed, "reset")) {
+            next_cfg.reset(self.gpa);
+        } else {
+            var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+            while (it.next()) |tok| {
+                if (std.mem.eql(u8, tok, "--reset")) {
+                    next_cfg.reset(self.gpa);
+                } else if (std.mem.startsWith(u8, tok, "-Doptimize=")) {
+                    const val = tok["-Doptimize=".len..];
+                    next_cfg.optimize = OptimizeMode.parse(val) orelse {
+                        next_cfg.deinit(self.gpa);
+                        return .{ .err = try std.fmt.allocPrint(
+                            self.gpa,
+                            "Invalid optimize mode '{s}'. Expected one of: debug, safe, fast, small.",
+                            .{val},
+                        ) };
+                    };
+                } else if (std.mem.eql(u8, tok, "-O")) {
+                    const val = it.next() orelse {
+                        next_cfg.deinit(self.gpa);
+                        return .{ .err = try self.gpa.dupe(u8, "Flag '-O' requires a value: debug, safe, fast, or small.") };
+                    };
+                    next_cfg.optimize = OptimizeMode.parse(val) orelse {
+                        next_cfg.deinit(self.gpa);
+                        return .{ .err = try std.fmt.allocPrint(
+                            self.gpa,
+                            "Invalid optimize mode '{s}'. Expected one of: debug, safe, fast, small.",
+                            .{val},
+                        ) };
+                    };
+                } else if (std.mem.startsWith(u8, tok, "-O") and tok.len > 2) {
+                    const val = tok[2..];
+                    next_cfg.optimize = OptimizeMode.parse(val) orelse {
+                        next_cfg.deinit(self.gpa);
+                        return .{ .err = try std.fmt.allocPrint(
+                            self.gpa,
+                            "Invalid optimize flag '{s}'. Expected -Odebug, -Osafe, -Ofast, or -Osmall.",
+                            .{tok},
+                        ) };
+                    };
+                } else if (std.mem.eql(u8, tok, "-freference-trace") or
+                    std.mem.eql(u8, tok, "-fno-reference-trace") or
+                    std.mem.startsWith(u8, tok, "-freference-trace="))
+                {
+                    if (std.mem.startsWith(u8, tok, "-freference-trace=")) {
+                        const num = tok["-freference-trace=".len..];
+                        _ = std.fmt.parseInt(u32, num, 10) catch {
+                            next_cfg.deinit(self.gpa);
+                            return .{ .err = try std.fmt.allocPrint(
+                                self.gpa,
+                                "Invalid reference trace count in '{s}'. Expected an integer.",
+                                .{tok},
+                            ) };
+                        };
+                    }
+                    if (next_cfg.reference_trace) |old| self.gpa.free(old);
+                    next_cfg.reference_trace = try self.gpa.dupe(u8, tok);
+                } else if (std.mem.eql(u8, tok, "--error-limit")) {
+                    const val = it.next() orelse {
+                        next_cfg.deinit(self.gpa);
+                        return .{ .err = try self.gpa.dupe(u8, "Flag '--error-limit' requires an integer value.") };
+                    };
+                    _ = std.fmt.parseInt(u32, val, 10) catch {
+                        next_cfg.deinit(self.gpa);
+                        return .{ .err = try std.fmt.allocPrint(
+                            self.gpa,
+                            "Invalid --error-limit value '{s}'. Expected an integer.",
+                            .{val},
+                        ) };
+                    };
+                    if (next_cfg.error_limit) |old| self.gpa.free(old);
+                    next_cfg.error_limit = try self.gpa.dupe(u8, val);
+                } else if (std.mem.startsWith(u8, tok, "--error-limit=")) {
+                    const val = tok["--error-limit=".len..];
+                    _ = std.fmt.parseInt(u32, val, 10) catch {
+                        next_cfg.deinit(self.gpa);
+                        return .{ .err = try std.fmt.allocPrint(
+                            self.gpa,
+                            "Invalid --error-limit value '{s}'. Expected an integer.",
+                            .{val},
+                        ) };
+                    };
+                    if (next_cfg.error_limit) |old| self.gpa.free(old);
+                    next_cfg.error_limit = try self.gpa.dupe(u8, val);
+                } else if (std.mem.startsWith(u8, tok, "-Dcpu=") or std.mem.startsWith(u8, tok, "-mcpu=")) {
+                    const val = tok[6..];
+                    if (val.len == 0) {
+                        next_cfg.deinit(self.gpa);
+                        return .{ .err = try self.gpa.dupe(u8, "CPU target flag cannot be empty.") };
+                    }
+                    if (next_cfg.cpu) |old| self.gpa.free(old);
+                    next_cfg.cpu = try self.gpa.dupe(u8, val);
+                } else {
+                    next_cfg.deinit(self.gpa);
+                    return .{ .err = try std.fmt.allocPrint(
+                        self.gpa,
+                        "Unsupported compiler flag '{s}'. Supported: --reset, -Doptimize=debug|safe|fast|small, -O <mode>, -freference-trace[=N], -fno-reference-trace, --error-limit <N>, -Dcpu=<cpu>.",
+                        .{tok},
+                    ) };
+                }
+            }
+        }
+
+        const daemon_changed = !CompilerConfig.daemonFlagsEqual(self.config, next_cfg);
+        self.config.deinit(self.gpa);
+        self.config = next_cfg;
+        self.has_last_rel_build = false;
+
+        if (daemon_changed) {
+            self.joinWarmupIfRunning();
+            self.teardownProc(true);
+        }
+
+        return .{ .ok = try self.config.formatReport(self.gpa) };
+    }
+
+    /// Build an isolated optimized shared library (`%%release [fast|safe|small]` or `%flags -Doptimize=...`)
+    /// directly into `loaded/session_gen_<N>.so` without touching or invalidating the warm Debug BSP daemon!
+    pub fn buildOptimizedCell(
+        self: *CompilerDaemon,
+        cell_source: []const u8,
+        prelude_source: []const u8,
+        header_lines: usize,
+        opt_mode: OptimizeMode,
+    ) !BuildResult {
+        const rel_hash = computeOptimizedBuildHash(opt_mode, self.config, prelude_source, cell_source);
+        if (self.has_last_rel_build and std.mem.eql(u8, &rel_hash, &self.last_rel_hash)) {
+            if (self.last_rel_so_abs_path) |cached_so| {
+                return .{
+                    .ok = .{
+                        .so_abs_path = try self.gpa.dupe(u8, cached_so),
+                        .generation = self.last_rel_so_gen,
+                        .build_ns = 0,
+                        .copy_ns = 0,
+                        .copy_stats = .{ .apparent_bytes = 0, .copied_bytes = 0, .used_sparse = true },
+                        .cached_hit = true,
+                    },
+                };
+            }
+        }
+
+        const t_build0 = Io.Clock.Timestamp.now(self.io, .awake);
+
+        if (!self.release_initialized) {
+            try Io.Dir.cwd().createDirPath(self.io, self.release_dir_path);
+            var init_dir = try Io.Dir.openDirAbsolute(self.io, self.release_dir_path, .{});
+            defer init_dir.close(self.io);
+            try atomicWriteFile(init_dir, self.io, "kernel_rt.zig", embedded_kernel_rt);
+            try atomicWriteFile(init_dir, self.io, "session.zig", generated_session_zig);
+            self.release_initialized = true;
+        }
+
+        var rel_dir = try Io.Dir.openDirAbsolute(self.io, self.release_dir_path, .{});
+        defer rel_dir.close(self.io);
+        try atomicWriteFile(rel_dir, self.io, "prelude.zig", prelude_source);
+        try atomicWriteFile(rel_dir, self.io, "cell.zig", cell_source);
+
+        const gen = self.next_gen;
+        self.next_gen += 1;
+        var name_buf: [64]u8 = undefined;
+        const so_name = try std.fmt.bufPrint(&name_buf, "session_gen_{d}.so", .{gen});
+        const so_abs_path = try std.fs.path.join(self.gpa, &.{ self.loaded_dir_path, so_name });
+        errdefer self.gpa.free(so_abs_path);
+
+        const emit_arg = try std.fmt.allocPrint(self.gpa, "-femit-bin={s}", .{so_abs_path});
+        defer self.gpa.free(emit_arg);
+        const mroot_arg = try std.fmt.allocPrint(self.gpa, "-Mroot={s}/session.zig", .{self.release_dir_path});
+        defer self.gpa.free(mroot_arg);
+        const mrt_arg = try std.fmt.allocPrint(self.gpa, "-Mkernel_rt={s}/kernel_rt.zig", .{self.release_dir_path});
+        defer self.gpa.free(mrt_arg);
+
+        var argv_list: std.ArrayList([]const u8) = .empty;
+        defer argv_list.deinit(self.gpa);
+        var owned_extra: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned_extra.items) |s| self.gpa.free(s);
+            owned_extra.deinit(self.gpa);
+        }
+
+        try argv_list.appendSlice(self.gpa, &.{
+            self.zig_exe,
+            "build-lib",
+            "-dynamic",
+            "-fPIC",
+            "-lc",
+            "-O",
+            opt_mode.cliValue(),
+            "--cache-dir",
+            self.release_cache_dir_path,
+            emit_arg,
+            "--color",
+            "off",
+        });
+        if (self.config.reference_trace) |rt_flag| {
+            try argv_list.append(self.gpa, rt_flag);
+        }
+        if (self.config.cpu) |cpu| {
+            const mcpu = try std.fmt.allocPrint(self.gpa, "-mcpu={s}", .{cpu});
+            try owned_extra.append(self.gpa, mcpu);
+            try argv_list.append(self.gpa, mcpu);
+        }
+        try argv_list.appendSlice(self.gpa, &.{ "--dep", "kernel_rt", mroot_arg, mrt_arg });
+
+        var child = std.process.spawn(self.io, .{
+            .argv = argv_list.items,
+            .cwd = .{ .dir = rel_dir },
+            .environ_map = self.environ_map,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        }) catch |err| {
+            self.gpa.free(so_abs_path);
+            const msg = try std.fmt.allocPrint(
+                self.gpa,
+                "Failed to spawn Zig release compiler '{s}': {s}",
+                .{ self.zig_exe, @errorName(err) },
+            );
+            return .{ .daemon_error = msg };
+        };
+        errdefer child.kill(self.io);
+
+        if (child.id) |pid| {
+            self.registerReleasePid(pid);
+        }
+        defer self.clearReleasePid();
+
+        var mr_buf: Io.File.MultiReader.Buffer(2) = undefined;
+        var mr: Io.File.MultiReader = undefined;
+        mr.init(self.gpa, self.io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer mr.deinit();
+
+        while (mr.fill(4096, .none)) |_| {} else |err| switch (err) {
+            error.EndOfStream => {},
+            else => |e| return e,
+        }
+        mr.checkAnyError() catch {};
+
+        const term = try child.wait(self.io);
+        const build_ns = t_build0.untilNow(self.io).raw.nanoseconds;
+
+        if (self.interrupted.load(.acquire)) {
+            self.gpa.free(so_abs_path);
+            return .interrupted;
+        }
+
+        if (!term.success()) {
+            self.gpa.free(so_abs_path);
+            const stderr_bytes = try mr.toOwnedSlice(1);
+            defer self.gpa.free(stderr_bytes);
+            const stdout_bytes = try mr.toOwnedSlice(0);
+            defer self.gpa.free(stdout_bytes);
+            const diag_src = if (stderr_bytes.len > 0) stderr_bytes else stdout_bytes;
+            const diag = try wrapper.remapCompileDiagnostics(
+                self.gpa,
+                diag_src,
+                self.release_cell_path,
+                header_lines,
+            );
+            return .{ .compile_error = diag };
+        }
+
+        const cached_copy = try self.gpa.dupe(u8, so_abs_path);
+        if (self.last_rel_so_abs_path) |old| self.gpa.free(old);
+        self.last_rel_so_abs_path = cached_copy;
+        self.last_rel_so_gen = gen;
+        self.last_rel_hash = rel_hash;
+        self.has_last_rel_build = true;
+
+        return .{
+            .ok = .{
+                .so_abs_path = so_abs_path,
+                .generation = gen,
+                .build_ns = build_ns,
+                .copy_ns = 0,
+                .copy_stats = .{ .apparent_bytes = 0, .copied_bytes = 0, .used_sparse = true },
+                .cached_hit = false,
+            },
+        };
+    }
+
     fn copyArtifactToUniqueGen(
         self: *CompilerDaemon,
         artifact_rel: []const u8,
@@ -812,6 +1317,27 @@ pub const CompilerDaemon = struct {
 fn sha256(bytes: []const u8) [32]u8 {
     var out: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+fn computeOptimizedBuildHash(
+    opt_mode: OptimizeMode,
+    cfg: CompilerConfig,
+    prelude_source: []const u8,
+    cell_source: []const u8,
+) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(opt_mode.cliValue());
+    h.update(&.{0});
+    if (cfg.reference_trace) |s| h.update(s);
+    h.update(&.{0});
+    if (cfg.cpu) |s| h.update(s);
+    h.update(&.{0});
+    h.update(prelude_source);
+    h.update(&.{0});
+    h.update(cell_source);
+    var out: [32]u8 = undefined;
+    h.final(&out);
     return out;
 }
 
@@ -1090,4 +1616,15 @@ fn copyExtent(
         try dst.writePositionalAll(io, scratch[0..n], pos);
         pos += n;
     }
+}
+
+test "OptimizeMode parses Zig 0.17.1 and legacy spellings cleanly" {
+    try std.testing.expectEqual(OptimizeMode.debug, OptimizeMode.parse("debug").?);
+    try std.testing.expectEqual(OptimizeMode.safe, OptimizeMode.parse("safe").?);
+    try std.testing.expectEqual(OptimizeMode.safe, OptimizeMode.parse("ReleaseSafe").?);
+    try std.testing.expectEqual(OptimizeMode.fast, OptimizeMode.parse("fast").?);
+    try std.testing.expectEqual(OptimizeMode.fast, OptimizeMode.parse("ReleaseFast").?);
+    try std.testing.expectEqual(OptimizeMode.small, OptimizeMode.parse("small").?);
+    try std.testing.expectEqual(OptimizeMode.small, OptimizeMode.parse("ReleaseSmall").?);
+    try std.testing.expect(OptimizeMode.parse("bogus") == null);
 }

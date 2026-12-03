@@ -48,6 +48,12 @@ pub const Kernel = struct {
     control: *zmq.RouterSocket,
     stdin: *zmq.RouterSocket,
 
+    stdin_mutex: Io.Mutex,
+    stdin_cond: Io.Condition,
+    stdin_waiting: bool,
+    stdin_interrupted: bool,
+    stdin_reply: ?[]u8,
+
     pub fn start(
         gpa: std.mem.Allocator,
         io: Io,
@@ -99,6 +105,11 @@ pub const Kernel = struct {
             .shell = shell,
             .control = control,
             .stdin = stdin,
+            .stdin_mutex = .init,
+            .stdin_cond = .init,
+            .stdin_waiting = false,
+            .stdin_interrupted = false,
+            .stdin_reply = null,
         };
         return self;
     }
@@ -113,9 +124,17 @@ pub const Kernel = struct {
         };
     }
 
+    fn wakeStdinInterrupt(self: *Kernel) void {
+        self.stdin_mutex.lockUncancelable(self.io);
+        self.stdin_interrupted = true;
+        self.stdin_cond.broadcast(self.io);
+        self.stdin_mutex.unlock(self.io);
+    }
+
     pub fn requestShutdown(self: *Kernel, restart: bool) void {
         self.restart_requested.store(restart, .release);
         self.shutdown_requested.store(true, .release);
+        self.wakeStdinInterrupt();
         _ = self.exec.interrupt();
         self.shell.close();
         self.control.close();
@@ -125,6 +144,10 @@ pub const Kernel = struct {
     pub fn deinit(self: *Kernel) void {
         const gpa = self.gpa;
         self.requestShutdown(false);
+        if (self.stdin_reply) |r| {
+            gpa.free(r);
+            self.stdin_reply = null;
+        }
         self.stdin.deinit();
         self.control.deinit();
         self.shell.deinit();
@@ -135,10 +158,13 @@ pub const Kernel = struct {
         gpa.destroy(self);
     }
 
-    /// Run `control` on its own OS thread and `shell` on the current thread until shutdown.
+    /// Run `control` and `stdin` on dedicated OS threads and `shell` on the current thread until shutdown.
     pub fn run(self: *Kernel) !void {
         const control_thread = try std.Thread.spawn(.{}, controlLoop, .{self});
         defer control_thread.join();
+
+        const stdin_thread = try std.Thread.spawn(.{}, stdinLoop, .{self});
+        defer stdin_thread.join();
 
         self.shellLoop();
     }
@@ -148,6 +174,53 @@ pub const Kernel = struct {
             var msg = self.control.recv() catch break;
             defer msg.deinit(self.gpa);
             self.handleIncoming(self.control, msg.frames) catch {};
+        }
+    }
+
+    fn stdinLoop(self: *Kernel) void {
+        while (!self.shutdown_requested.load(.acquire)) {
+            var msg = self.stdin.recv() catch break;
+            defer msg.deinit(self.gpa);
+            self.handleStdinMessage(msg.frames);
+        }
+    }
+
+    fn handleStdinMessage(self: *Kernel, raw_frames: [][]u8) void {
+        var stack_views: [16][]const u8 = undefined;
+        var heap_views: ?[][]const u8 = null;
+        defer if (heap_views) |hv| self.gpa.free(hv);
+
+        const const_frames: []const []const u8 = if (raw_frames.len <= stack_views.len) blk: {
+            for (raw_frames, 0..) |f, i| stack_views[i] = f;
+            break :blk stack_views[0..raw_frames.len];
+        } else blk: {
+            const hv = self.gpa.alloc([]const u8, raw_frames.len) catch return;
+            for (raw_frames, 0..) |f, i| hv[i] = f;
+            heap_views = hv;
+            break :blk hv;
+        };
+
+        const view = protocol.WireMessageView.parseAndVerify(const_frames, self.key) catch return;
+        var parsed_hdr = std.json.parseFromSlice(protocol.Header, self.gpa, view.header_json, .{
+            .ignore_unknown_fields = true,
+        }) catch return;
+        defer parsed_hdr.deinit();
+        if (!std.mem.eql(u8, parsed_hdr.value.msg_type, "input_reply")) return;
+
+        var parsed_rep = std.json.parseFromSlice(protocol.InputReply, self.gpa, view.content_json, .{
+            .ignore_unknown_fields = true,
+        }) catch return;
+        defer parsed_rep.deinit();
+
+        const val_copy = self.gpa.dupe(u8, parsed_rep.value.value) catch return;
+        self.stdin_mutex.lockUncancelable(self.io);
+        defer self.stdin_mutex.unlock(self.io);
+        if (self.stdin_waiting) {
+            if (self.stdin_reply) |old| self.gpa.free(old);
+            self.stdin_reply = val_copy;
+            self.stdin_cond.broadcast(self.io);
+        } else {
+            self.gpa.free(val_copy);
         }
     }
 
@@ -309,8 +382,13 @@ pub const Kernel = struct {
             try self.sendRouterReply(socket, view.identities, "comm_info_reply", view.header_json, reply_json);
         } else if (std.mem.eql(u8, msg_type, "is_complete_request")) {
             try self.handleIsComplete(socket, view);
+        } else if (std.mem.eql(u8, msg_type, "complete_request")) {
+            try self.handleComplete(socket, view);
+        } else if (std.mem.eql(u8, msg_type, "inspect_request")) {
+            try self.handleInspect(socket, view);
         } else if (std.mem.eql(u8, msg_type, "interrupt_request")) {
             _ = self.interrupt_count.fetchAdd(1, .monotonic);
+            self.wakeStdinInterrupt();
             _ = self.exec.interrupt();
             const reply_json = try protocol.stringifyJson(self.gpa, protocol.InterruptReply{});
             defer self.gpa.free(reply_json);
@@ -339,6 +417,7 @@ pub const Kernel = struct {
     const IopubStreamCtx = struct {
         kernel: *Kernel,
         parent_header_json: []const u8,
+        identities: []const []const u8,
         exec_count: u64,
     };
 
@@ -355,6 +434,51 @@ pub const Kernel = struct {
     fn onExecuteResult(ctx_ptr: *anyopaque, text_plain: []const u8) void {
         const ctx: *IopubStreamCtx = @ptrCast(@alignCast(ctx_ptr));
         ctx.kernel.publishExecuteResult(ctx.parent_header_json, ctx.exec_count, text_plain) catch {};
+    }
+
+    fn onInputRequest(ctx_ptr: *anyopaque, prompt: []const u8, password: bool) executor.InputReplyData {
+        const ctx: *IopubStreamCtx = @ptrCast(@alignCast(ctx_ptr));
+        const self = ctx.kernel;
+
+        self.stdin_mutex.lockUncancelable(self.io);
+        if (self.stdin_reply) |old| {
+            self.gpa.free(old);
+            self.stdin_reply = null;
+        }
+        self.stdin_waiting = true;
+        self.stdin_interrupted = false;
+        self.stdin_mutex.unlock(self.io);
+
+        defer {
+            self.stdin_mutex.lockUncancelable(self.io);
+            self.stdin_waiting = false;
+            if (self.stdin_reply) |leftover| {
+                self.gpa.free(leftover);
+                self.stdin_reply = null;
+            }
+            self.stdin_mutex.unlock(self.io);
+        }
+
+        const req_json = protocol.stringifyJson(self.gpa, protocol.InputRequest{
+            .prompt = prompt,
+            .password = password,
+        }) catch return .not_allowed;
+        defer self.gpa.free(req_json);
+
+        self.sendRouterReply(self.stdin, ctx.identities, "input_request", ctx.parent_header_json, req_json) catch {
+            return .not_allowed;
+        };
+
+        self.stdin_mutex.lockUncancelable(self.io);
+        defer self.stdin_mutex.unlock(self.io);
+        while (self.stdin_reply == null and !self.stdin_interrupted and !self.shutdown_requested.load(.acquire)) {
+            self.stdin_cond.waitUncancelable(self.io, &self.stdin_mutex);
+        }
+        if (self.stdin_reply) |val| {
+            self.stdin_reply = null;
+            return .{ .ok = val };
+        }
+        return .interrupted;
     }
 
     fn handleExecute(self: *Kernel, socket: *zmq.RouterSocket, view: protocol.WireMessageView) !void {
@@ -383,6 +507,7 @@ pub const Kernel = struct {
         var stream_ctx: IopubStreamCtx = .{
             .kernel = self,
             .parent_header_json = view.header_json,
+            .identities = view.identities,
             .exec_count = exec_count,
         };
         const sink: ?executor.StreamSink = if (req.silent) null else .{
@@ -397,8 +522,12 @@ pub const Kernel = struct {
             .ctx = &stream_ctx,
             .on_result = onExecuteResult,
         };
+        const input_sink: ?executor.InputSink = if (!req.silent and req.allow_stdin) .{
+            .ctx = &stream_ctx,
+            .on_input = onInputRequest,
+        } else null;
 
-        var outcome = try self.exec.executeCell(req.code, sink, display_sink, result_sink);
+        var outcome = try self.exec.executeCell(req.code, sink, display_sink, result_sink, input_sink);
         defer outcome.deinit(self.gpa);
 
         switch (outcome) {
@@ -449,6 +578,46 @@ pub const Kernel = struct {
         });
         defer self.gpa.free(reply_json);
         try self.sendRouterReply(socket, view.identities, "is_complete_reply", view.header_json, reply_json);
+    }
+
+    fn handleComplete(self: *Kernel, socket: *zmq.RouterSocket, view: protocol.WireMessageView) !void {
+        var parsed = try std.json.parseFromSlice(protocol.CompleteRequest, self.gpa, view.content_json, .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+
+        var res = try self.exec.completeCode(parsed.value.code, parsed.value.cursor_pos);
+        defer res.deinit(self.gpa);
+
+        const match_views = try self.gpa.alloc([]const u8, res.matches.len);
+        defer self.gpa.free(match_views);
+        for (res.matches, 0..) |m, idx| match_views[idx] = m;
+
+        const reply_json = try protocol.stringifyJson(self.gpa, protocol.CompleteReply{
+            .matches = match_views,
+            .cursor_start = res.cursor_start,
+            .cursor_end = res.cursor_end,
+        });
+        defer self.gpa.free(reply_json);
+        try self.sendRouterReply(socket, view.identities, "complete_reply", view.header_json, reply_json);
+    }
+
+    fn handleInspect(self: *Kernel, socket: *zmq.RouterSocket, view: protocol.WireMessageView) !void {
+        var parsed = try std.json.parseFromSlice(protocol.InspectRequest, self.gpa, view.content_json, .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+
+        var res = try self.exec.inspectCode(
+            parsed.value.code,
+            parsed.value.cursor_pos,
+            parsed.value.detail_level,
+        );
+        defer res.deinit(self.gpa);
+
+        const reply_json = try protocol.buildInspectReplyJson(self.gpa, res.found, res.text_plain);
+        defer self.gpa.free(reply_json);
+        try self.sendRouterReply(socket, view.identities, "inspect_reply", view.header_json, reply_json);
     }
 };
 
@@ -749,6 +918,55 @@ test "end-to-end Phase 4 kernel: hot-reload, session state, expression echo, sta
         defer gpa.free(rep_vars);
         try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "Point") != null);
         try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "[stale:") != null);
+
+        // Phase 5 live complete_request & inspect_request over shell socket (leak-checked!)
+        {
+            const comp_req = try protocol.stringifyJson(gpa, protocol.CompleteRequest{
+                .code = "p.",
+                .cursor_pos = 2,
+            });
+            defer gpa.free(comp_req);
+            try sendSignedClientRequest(gpa, io, shell, secret, "sess-5", "complete_request", comp_req);
+            var comp_raw = try shell.recvMultipart();
+            defer comp_raw.deinit(gpa);
+            const comp_rep = try verifyClientWireReply(gpa, &comp_raw, secret);
+            defer gpa.free(comp_rep.msg_type);
+            defer gpa.free(comp_rep.content);
+            try std.testing.expectEqualStrings("complete_reply", comp_rep.msg_type);
+            try std.testing.expect(std.mem.indexOf(u8, comp_rep.content, "\"z\"") != null);
+            try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf, null);
+
+            const insp_req = try protocol.stringifyJson(gpa, protocol.InspectRequest{
+                .code = "Point",
+                .cursor_pos = 3,
+                .detail_level = 0,
+            });
+            defer gpa.free(insp_req);
+            try sendSignedClientRequest(gpa, io, shell, secret, "sess-5", "inspect_request", insp_req);
+            var insp_raw = try shell.recvMultipart();
+            defer insp_raw.deinit(gpa);
+            const insp_rep = try verifyClientWireReply(gpa, &insp_raw, secret);
+            defer gpa.free(insp_rep.msg_type);
+            defer gpa.free(insp_rep.content);
+            try std.testing.expectEqualStrings("inspect_reply", insp_rep.msg_type);
+            try std.testing.expect(std.mem.indexOf(u8, insp_rep.content, "\"found\":true") != null);
+            try drainIopubUntilIdle(gpa, iopub, secret, &out_buf, &err_buf, &jerr_buf, null);
+        }
+
+        // Phase 5 magics: %time, %flags, %%fmt
+        {
+            const rep_time = try runPhase4Cell(gpa, io, shell, iopub, secret, "%time", &out_buf, &err_buf, &jerr_buf, &res_buf);
+            defer gpa.free(rep_time);
+            try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "[timing]") != null);
+
+            const rep_flags = try runPhase4Cell(gpa, io, shell, iopub, secret, "%flags", &out_buf, &err_buf, &jerr_buf, &res_buf);
+            defer gpa.free(rep_flags);
+            try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "optimize: debug") != null);
+
+            const rep_fmt = try runPhase4Cell(gpa, io, shell, iopub, secret, "%%fmt\nconst a:i32=1+2;\n", &out_buf, &err_buf, &jerr_buf, &res_buf);
+            defer gpa.free(rep_fmt);
+            try std.testing.expectEqualStrings("const a: i32 = 1 + 2;\n", out_buf.items);
+        }
 
         const rep_reset = try runPhase4Cell(gpa, io, shell, iopub, secret, "%reset", &out_buf, &err_buf, &jerr_buf, &res_buf);
         defer gpa.free(rep_reset);

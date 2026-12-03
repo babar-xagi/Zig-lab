@@ -5,7 +5,8 @@
 > - **Phase 1 (Complete):** Pure-Zig ZMTP 3.1/3.0 transport (zero `libzmq` C dependency), Jupyter Messaging Protocol `v5.5`, HMAC-SHA256 signing, `--install` CLI, and `busy`/`idle`/`interrupt`/`shutdown` handling.
 > - **Phase 2 (Complete):** AST cell wrapping (`wrapper.zig`), `is_complete_request` via `std.zig.Ast`, live concurrent `stdout`/`stderr` streaming, exact error line remapping, and stateless fallback (`--no-hotreload`).
 > - **Phase 3 (Complete):** Hot-Reload Core (`compiler.zig` + `worker.zig` + `kernel_rt.zig`) — long-lived BSP incremental compiler daemon (`zig build -fincremental --listen=-`), background pre-warming, sparse-copied `.so` generations, isolated persistent `--worker` process (`dlopen`, no `dlclose`), `rt.print`/`rt.display`/`rt.slotInit`, and automatic worker respawn after panics, interrupts, or external `SIGKILL`.
-> - **Phase 4 (`zigkernel/` v0.4.0 — Complete & Verified):** AST-Based Session State (`session.zig`) — automatic cross-cell `struct`/`enum`/`union`/`fn`/`const` persistence in `prelude.zig` with transactional rollback, automatic live `var` & runtime `const` persistence in the worker's `SlotStore` (with type inference and lazy slot loading), transitive stale-variable invalidation (`StaleVariableError` + structural `rt.typeHash`), trailing expression echoing (`execute_result` / `Out[N]`), `%vars` / `%reset` magics, clean panic traces, **~45–50 ms** stateful live edits, and **~2.0–2.6 ms** zero-copy/zero-`dlopen` cached re-runs.
+> - **Phase 4 (Complete):** AST-Based Session State (`session.zig`) — automatic cross-cell declarations in `prelude.zig`, automatic live `var` & runtime `const` persistence in worker `SlotStore`, transitive stale-variable invalidation (`StaleVariableError`), trailing expression echoing (`Out[N]`), `%vars` / `%reset`, **~45–50 ms** stateful live edits, and **~2.0–2.6 ms** cached re-runs.
+> - **Phase 5 (`zigkernel/` v0.5.0 — Complete & Verified):** Jupyter Polish (`intellisense.zig` + `kernel_rt.zig` + `compiler.zig` + `session.zig`) — rich MIME helpers (`rt.displayHtml`/`HtmlFmt`, `displayMarkdown`, `displaySvg`, native `displayJson`, `displayLatex`, `displayPng` with base64 encoding), sub-3 ms in-process AST completion (`complete_request`) & hover inspection (`inspect_request`), isolated `%%release [fast|safe|small]` optimized builds (4.2× speedup while preserving the warm Debug daemon), stackable `%%time` / `%time` per-stage timings, `%flags`, `%fmt` / `%%fmt` via `zig fmt --stdin`, and interrupt-safe `stdin` (`rt.input` / `rt.inputPassword`).
 > - **Legacy Python Prototype (`v0.7.0`):** Still available under `src/zig_jupyter_kernel/` (targets bundled `ziglang==0.16.0` as `"ZigLab (Zig 0.16)"`).
 
 ---
@@ -25,7 +26,7 @@ All commands below assume you start in the repository root (`/home/xagi/projects
 
 ---
 
-## 2. Build, Install & Test `zigkernel` (Phase 4 — Native Stateful Hot-Reload Zig Kernel)
+## 2. Build, Install & Test `zigkernel` (Phase 5 — Native Stateful Hot-Reload Zig Kernel)
 
 ### Step 1: Build the Native Binary
 
@@ -34,7 +35,7 @@ cd zigkernel
 zig build --summary all
 ```
 
-Produces `zigkernel/zig-out/bin/zigkernel` (v0.4.0, zero external C library installs required).
+Produces `zigkernel/zig-out/bin/zigkernel` (v0.5.0, zero external C library installs required).
 
 Check CLI version & help:
 ```bash
@@ -51,7 +52,7 @@ cd zigkernel
 zig build test --summary all
 ```
 
-Runs `25/25` tests (ZMTP 3.1/3.0 framing, `REP`/`PUB`/`ROUTER`, HMAC-SHA256, UUIDv4, ISO-8601, `--install`, `kernel_rt` structural `typeHash`/`show`/slots, `SlotStore` & fence scanner, AST cell wrapping & completeness, `SessionState` declaration/variable persistence & stale invalidation & comment-safe magics/identifiers & trailing expression wrapping, compile diagnostic line remapping, and a live 5-socket Phase 4 end-to-end integration test covering hot-reload, session state, `execute_result`, stale variables, `%vars`/`%reset`, panic worker auto-restart, and live infinite-loop interrupt) under `std.testing.allocator` leak checking.
+Runs `29/29` tests (ZMTP 3.1/3.0 framing, `REP`/`PUB`/`ROUTER`, HMAC-SHA256, UUIDv4, ISO-8601, `--install`, `kernel_rt` rich MIME/PNG/stdin/slots, `SlotStore` & fence scanner, AST cell wrapping & completeness, `SessionState` declarations/vars/stale-invalidation/Phase 5 magics, in-process `intellisense` completion & hover inspection, `OptimizeMode` flag parsing, compile diagnostic line remapping, and a live 5-socket Phase 5 end-to-end integration test) under `std.testing.allocator` leak checking.
 
 ### Step 3: Run the Independent Python Verification Suites (Zero External Deps)
 
@@ -62,12 +63,14 @@ python3 -W error zigkernel/tests/test_phase1_protocol.py
 python3 -W error zigkernel/tests/test_phase2_execution.py
 python3 -W error zigkernel/tests/test_phase3_hotreload.py
 python3 -W error zigkernel/tests/test_phase4_session.py
+python3 -W error zigkernel/tests/test_phase5_polish.py
 ```
 
 - `test_phase1_protocol.py` verifies CLI `--version` & `--install`, heartbeat echo, `kernel_info_request` (protocol `5.5`, `.zig`), real `execute_request` streaming + `busy`/`execute_input`/`stream`/`idle`, `silent=true`, >255-byte ZMTP `LONG` frames, tampered HMAC rejection, `is_complete_request`, `interrupt_request`, and clean `shutdown_request` process exit (`rc == 0`).
 - `test_phase2_execution.py` runs all 9 test cells verbatim (stderr, Zig 0.16/0.17 `std.Io.File.stdout().writer`, structs/enums/error unions, line-4 compile error mapping, returned `ZigError`, `Panic` + worker restart, live infinite-loop `KeyboardInterrupt` + worker restart, `200_000` → `300_000` prime benchmark, and `comptime fib`), plus wrapped line-2 error remapping and declaration-only cells.
 - `test_phase3_hotreload.py` verifies fast non-blocking startup during background daemon warmup, sub-300 ms edit-to-result speed budget (`~50 ms` observed), zero-copy/zero-`dlopen` identical-cell cached fast path (`~2.0 ms`), buffered `rt.print` flush without newline, `rt.display("text/html", ...)`, persistent worker `rt.slotInit` values + `SlotTypeMismatch`, transparent worker auto-respawn after external `SIGKILL` (`~18 ms`), compile-error recovery keeping the same worker alive, and `--no-hotreload` fallback.
-- `test_phase4_session.py` verifies Cells A–D verbatim (persisted `Point`/`dist` across cells + auto-persisted `var counter: i32 = 0` incrementing `1 → 2 → 3` with `2.4–2.6 ms` cached re-runs), struct redefinition → transitive & same-size `StaleVariableError` → re-initialization recovery, mixed cells + type-inferred `var` + runtime `const`, trailing expression echoing (`execute_result` / `Out[N]`), transactional rollback on broken declarations, exact `cell.zig:2:` line mapping with active prelude, stateful edit speed budget (`~45–49 ms`), `%vars` / `%reset` magics (`~1.5–1.6 ms`), and worker panic declaration survival with clean stack traces.
+- `test_phase4_session.py` verifies Cells A–D verbatim (persisted `Point`/`dist` across cells + auto-persisted `var counter: i32 = 0` incrementing `1 → 2 → 3` with `2.0–2.6 ms` cached re-runs), struct redefinition → transitive & same-size `StaleVariableError` → re-initialization recovery, mixed cells + type-inferred `var` + runtime `const`, trailing expression echoing (`execute_result` / `Out[N]`), transactional rollback on broken declarations, exact `cell.zig:2:` line mapping with active prelude, stateful edit speed budget (`~45–49 ms`), `%vars` / `%reset` magics (`~1.5–1.6 ms`), and worker panic declaration survival with clean stack traces.
+- `test_phase5_polish.py` verifies v0.5.0 metadata, `complete_request` (struct fields/methods, UTF-8 codepoint cursor, `rt.*`, `std.*`, `@builtins`, `%%` magics), `inspect_request` (structs, fields, `rt.*`, unknown symbols), rich MIME helpers (HTML, Markdown, SVG, native JSON object, LaTeX, pure-Zig 16×16 PNG via `rt.displayPng`), `%%time` + `%%release fast` benchmark vs Debug (4.2× faster, cached re-run, untouched warm Debug daemon at ~39 ms, exact `cell.zig:3:` release compile-error mapping), `%flags` / `%flags --reset`, `%%fmt` / `%fmt` via `zig fmt --stdin`, and interactive `stdin` (`input_request`/`input_reply` + `allow_stdin=False`).
 
 ### Step 4: Register `"Zig"` Kernel & Run in JupyterLab
 
@@ -85,10 +88,10 @@ Then launch JupyterLab:
 uv run --with jupyterlab jupyter lab
 ```
 Select the **"Zig"** kernel (not the legacy `"ZigLab (Zig 0.16)"` kernel):
-- **Cross-cell declarations**: `struct`, `enum`, `union`, `fn`, and comptime `const` definitions automatically persist in `prelude.zig` across cells; redefining a name replaces it cleanly, and compile errors roll back automatically.
-- **Cross-cell variables**: Top-level `var x = ...;` and runtime `const y = ...;` automatically persist in the worker's `SlotStore` (`rt.slotInit`/`rt.print`/`rt.display` also stay in scope). Redefining a type marks dependent variables stale with a clear `StaleVariableError` until re-initialized.
-- **Expression echoing**: End a cell with a bare expression without `;` (e.g., `2 + 3`, `dist(p)`, `counter`) to display `Out[N]: ...`.
-- **Session magics**: Run `%vars` to inspect persisted declarations and live/stale variables, or `%reset` to clear session state in place (`~1.6 ms`).
+- **Cross-cell declarations & variables**: `struct`, `enum`, `union`, `fn`, comptime `const`, top-level `var`, and runtime `const` automatically persist across cells; redefining a type marks dependent variables stale with `StaleVariableError` until re-initialized.
+- **Expression echoing & rich display**: End a cell with a bare expression for `Out[N]`, or call `rt.displayHtml` / `rt.displayHtmlFmt` / `rt.displayMarkdown` / `rt.displaySvg` / `rt.displayJson` / `rt.displayLatex` / `rt.displayPng(raw_png_bytes)`.
+- **Tab completion & Shift+Tab hover**: Instant in-process completions & docs for your structs/fields/methods, live variables, `rt.*`, `std.*`, `@builtins`, and magics.
+- **Magics & interactive input**: `%vars`, `%reset`, `%time`, `%%time`, `%%release [fast|safe|small]`, `%flags [--reset | -Doptimize=... | -freference-trace[=N] | -Dcpu=...]`, `%fmt`, `%%fmt`, and `rt.input(&buf, "Prompt: ")`.
 - **Standalone programs**: Cells with `pub fn main` (including `pub fn main(init: std.process.Init) !void`) still run verbatim.
 
 Run the `jupyter_kernel_test` conformance suite (once `jupyter-kernel-test` is available via `uv`):

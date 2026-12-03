@@ -20,12 +20,15 @@ const Io = std.Io;
 const protocol = @import("protocol.zig");
 const wrapper = @import("wrapper.zig");
 const session = @import("session.zig");
+const intellisense = @import("intellisense.zig");
 const compiler = @import("compiler.zig");
 const worker = @import("worker.zig");
 
 pub const StreamSink = worker.StreamSink;
 pub const DisplaySink = worker.DisplaySink;
 pub const ResultSink = worker.ResultSink;
+pub const InputSink = worker.InputSink;
+pub const InputReplyData = worker.InputReplyData;
 
 pub const ExecutionOutcome = union(enum) {
     ok,
@@ -47,6 +50,28 @@ pub const ExecutionTimings = struct {
     run_ns: i96 = 0,
     cached_hit: bool = false,
     hot_reload: bool = true,
+    optimize_mode: compiler.OptimizeMode = .debug,
+    valid: bool = false,
+
+    pub fn formatReport(self: ExecutionTimings, gpa: std.mem.Allocator) ![]u8 {
+        const toMs = struct {
+            fn f(ns: i96) f64 {
+                if (ns <= 0) return 0.0;
+                return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+            }
+        }.f;
+        const wrap_ms = toMs(self.wrap_ns);
+        const build_ms = toMs(self.build_ns);
+        const copy_ms = toMs(self.copy_ns);
+        const run_ms = toMs(self.run_ns);
+        const total_ms = wrap_ms + build_ms + copy_ms + run_ms;
+        const cache_str = if (self.cached_hit) "hit" else "miss";
+        return std.fmt.allocPrint(
+            gpa,
+            "[timing] mode={s} cache={s} | parse: {d:.2} ms | compile: {d:.2} ms | copy: {d:.2} ms | run: {d:.2} ms | total: {d:.2} ms\n",
+            .{ self.optimize_mode.displayName(), cache_str, wrap_ms, build_ms, copy_ms, run_ms, total_ms },
+        );
+    }
 };
 
 pub const ExecutorOptions = struct {
@@ -363,6 +388,29 @@ pub const Executor = struct {
         return hit;
     }
 
+    /// Compute code completions against live session declarations, variables, and Zig std/rt symbols.
+    pub fn completeCode(
+        self: *Executor,
+        code: []const u8,
+        cursor_pos: usize,
+    ) !intellisense.CompleteResult {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        return intellisense.complete(self.gpa, &self.session_state, code, cursor_pos);
+    }
+
+    /// Compute hover inspection info for the symbol at `cursor_pos`.
+    pub fn inspectCode(
+        self: *Executor,
+        code: []const u8,
+        cursor_pos: usize,
+        detail_level: u8,
+    ) !intellisense.InspectResult {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        return intellisense.inspect(self.gpa, &self.session_state, code, cursor_pos, detail_level);
+    }
+
     /// Wrap, build, and execute a Zig cell, streaming stdout/stderr/display_data/execute_result live.
     pub fn executeCell(
         self: *Executor,
@@ -370,9 +418,10 @@ pub const Executor = struct {
         sink: ?StreamSink,
         display_sink: ?DisplaySink,
         result_sink: ?ResultSink,
+        input_sink: ?InputSink,
     ) !ExecutionOutcome {
         if (self.hot_reload) {
-            return self.executeHotReload(code, sink, display_sink, result_sink);
+            return self.executeHotReload(code, sink, display_sink, result_sink, input_sink);
         }
         return self.executeStateless(code, sink);
     }
@@ -383,6 +432,7 @@ pub const Executor = struct {
         sink: ?StreamSink,
         display_sink: ?DisplaySink,
         result_sink: ?ResultSink,
+        input_sink: ?InputSink,
     ) !ExecutionOutcome {
         self.exec_mutex.lockUncancelable(self.io);
         defer self.exec_mutex.unlock(self.io);
@@ -402,33 +452,88 @@ pub const Executor = struct {
 
         switch (prep) {
             .empty => {
-                self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
                 return .ok;
             },
             .magic_reset => {
                 self.session_state.clear();
                 ws.clearSlots();
                 if (sink) |s| s.emit("stdout", "Session reset: cleared declarations and variables.\n");
-                self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
                 return .ok;
             },
             .magic_vars => |report| {
                 if (sink) |s| s.emit("stdout", report);
-                self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
                 return .ok;
+            },
+            .magic_time_last => {
+                if (self.last_timings.valid) {
+                    const rep = try self.last_timings.formatReport(self.gpa);
+                    defer self.gpa.free(rep);
+                    if (sink) |s| s.emit("stdout", rep);
+                } else {
+                    if (sink) |s| s.emit("stdout", "No cell execution timed yet.\n");
+                }
+                return .ok;
+            },
+            .magic_flags => |args| {
+                var res = try cd.reconfigureFlags(args);
+                defer res.deinit(self.gpa);
+                switch (res) {
+                    .ok => |report| {
+                        if (sink) |s| s.emit("stdout", report);
+                        return .ok;
+                    },
+                    .err => |msg| {
+                        return .{ .err = try makeSimpleNamedError(self.gpa, "MagicError", msg) };
+                    },
+                }
+            },
+            .magic_fmt => |opt_src| {
+                const owned_prelude: ?[]u8 = if (opt_src == null)
+                    try self.session_state.renderUserDeclsForFormat(self.gpa)
+                else
+                    null;
+                defer if (owned_prelude) |p| self.gpa.free(p);
+
+                const src_to_fmt = opt_src orelse owned_prelude.?;
+                if (std.mem.trim(u8, src_to_fmt, " \t\r\n").len == 0) {
+                    if (sink) |s| s.emit("stdout", "No Zig code to format.\n");
+                    return .ok;
+                }
+
+                var fmt_res = try self.formatZigSource(src_to_fmt);
+                defer fmt_res.deinit(self.gpa);
+                switch (fmt_res) {
+                    .ok => |formatted| {
+                        if (sink) |s| s.emit("stdout", formatted);
+                        return .ok;
+                    },
+                    .err => |msg| {
+                        return .{ .err = try makeSimpleNamedError(self.gpa, "FormatError", msg) };
+                    },
+                }
+            },
+            .magic_error => |*diag| {
+                const moved = diag.*;
+                diag.* = .{ .ename = &.{}, .evalue = &.{}, .traceback = &.{} };
+                return .{ .err = moved };
             },
             .stale_error => |*diag| {
                 const moved = diag.*;
                 diag.* = .{ .ename = &.{}, .evalue = &.{}, .traceback = &.{} };
-                self.last_timings = .{ .wrap_ns = wrap_ns, .hot_reload = true };
                 return .{ .err = moved };
             },
             .compile => |*c| {
-                // Stage 1: Incremental rebuild via long-lived BSP daemon + sparse copy to unique .so
+                const effective_opt = c.release_mode orelse cd.config.optimize;
+
+                // Stage 1: Build shared library (incremental Debug BSP daemon OR isolated release build-lib)
                 self.compiling.store(true, .release);
                 var build_res = blk: {
                     defer self.compiling.store(false, .release);
-                    break :blk try cd.buildCellWithPrelude(c.cell_source, c.prelude_source, c.header_lines);
+                    if (effective_opt == .debug) {
+                        break :blk try cd.buildCellWithPrelude(c.cell_source, c.prelude_source, c.header_lines);
+                    } else {
+                        break :blk try cd.buildOptimizedCell(c.cell_source, c.prelude_source, c.header_lines, effective_opt);
+                    }
                 };
                 defer build_res.deinit(self.gpa);
 
@@ -441,14 +546,7 @@ pub const Executor = struct {
                     },
                     .interrupted => return .{ .err = try makeInterruptedError(self.gpa) },
                     .daemon_error => |msg| {
-                        const ename = try self.gpa.dupe(u8, "ToolchainError");
-                        errdefer self.gpa.free(ename);
-                        const evalue = try self.gpa.dupe(u8, msg);
-                        errdefer self.gpa.free(evalue);
-                        const tb = try self.gpa.alloc([]u8, 1);
-                        errdefer self.gpa.free(tb);
-                        tb[0] = try self.gpa.dupe(u8, msg);
-                        return .{ .err = .{ .ename = ename, .evalue = evalue, .traceback = tb } };
+                        return .{ .err = try makeSimpleNamedError(self.gpa, "ToolchainError", msg) };
                     },
                     .ok => |built| {
                         // Evict worker slots invalidated by redefined declarations before running.
@@ -465,6 +563,7 @@ pub const Executor = struct {
                             sink,
                             display_sink,
                             result_sink,
+                            input_sink,
                         );
                         defer run_res.deinit(self.gpa);
 
@@ -483,7 +582,14 @@ pub const Executor = struct {
                                     .run_ns = ok_info.run_ns,
                                     .cached_hit = built.cached_hit,
                                     .hot_reload = true,
+                                    .optimize_mode = effective_opt,
+                                    .valid = true,
                                 };
+                                if (c.want_time) {
+                                    const timing_report = try self.last_timings.formatReport(self.gpa);
+                                    defer self.gpa.free(timing_report);
+                                    if (sink) |s| s.emit("stdout", timing_report);
+                                }
                                 return .ok;
                             },
                             .interrupted => return .{ .err = try makeInterruptedError(self.gpa) },
@@ -497,6 +603,116 @@ pub const Executor = struct {
                 }
             },
         }
+    }
+
+    const FormatResult = union(enum) {
+        ok: []u8,
+        err: []u8,
+
+        fn deinit(self: *FormatResult, gpa: std.mem.Allocator) void {
+            switch (self.*) {
+                .ok => |s| gpa.free(s),
+                .err => |s| gpa.free(s),
+            }
+            self.* = .{ .ok = &.{} };
+        }
+    };
+
+    fn runZigFmtStdin(self: *Executor, input_src: []const u8) !FormatResult {
+        var child = std.process.spawn(self.io, .{
+            .argv = &.{ self.zig_exe, "fmt", "--stdin" },
+            .cwd = .{ .dir = self.session_dir },
+            .environ_map = self.environ_map,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        }) catch |err| {
+            return .{ .err = try std.fmt.allocPrint(self.gpa, "Failed to spawn '{s} fmt --stdin': {s}", .{
+                self.zig_exe,
+                @errorName(err),
+            }) };
+        };
+        errdefer child.kill(self.io);
+
+        if (child.stdin) |stdin_file| {
+            stdin_file.writeStreamingAll(self.io, input_src) catch {};
+            stdin_file.close(self.io);
+            child.stdin = null;
+        }
+
+        var mr_buf: Io.File.MultiReader.Buffer(2) = undefined;
+        var mr: Io.File.MultiReader = undefined;
+        mr.init(self.gpa, self.io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer mr.deinit();
+
+        while (mr.fill(4096, .none)) |_| {} else |err| switch (err) {
+            error.EndOfStream => {},
+            else => |e| return e,
+        }
+        mr.checkAnyError() catch {};
+
+        const term = try child.wait(self.io);
+        const stdout_bytes = try mr.toOwnedSlice(0);
+        errdefer self.gpa.free(stdout_bytes);
+        const stderr_bytes = try mr.toOwnedSlice(1);
+        defer self.gpa.free(stderr_bytes);
+
+        if (term.success()) {
+            return .{ .ok = stdout_bytes };
+        }
+        self.gpa.free(stdout_bytes);
+        const msg = if (stderr_bytes.len > 0)
+            try self.gpa.dupe(u8, std.mem.trim(u8, stderr_bytes, " \t\r\n"))
+        else
+            try self.gpa.dupe(u8, "zig fmt failed to parse Zig source");
+        return .{ .err = msg };
+    }
+
+    /// Format Zig source via `zig fmt --stdin`, automatically supporting both top-level declarations
+    /// and bare notebook statement blocks (by temporarily wrapping inside a function if needed).
+    fn formatZigSource(self: *Executor, src: []const u8) !FormatResult {
+        var direct = try self.runZigFmtStdin(src);
+        if (direct == .ok) return direct;
+
+        // Fallback: try formatting as a statement block inside a temporary wrapper function!
+        const wrapped = try std.fmt.allocPrint(self.gpa, "pub fn __zk_fmt() void {{\n{s}\n}}\n", .{src});
+        defer self.gpa.free(wrapped);
+
+        var wrapped_res = try self.runZigFmtStdin(wrapped);
+        if (wrapped_res != .ok) {
+            wrapped_res.deinit(self.gpa);
+            return direct;
+        }
+        direct.deinit(self.gpa);
+        defer wrapped_res.deinit(self.gpa);
+
+        const formatted_full = wrapped_res.ok;
+        const header = "pub fn __zk_fmt() void {\n";
+        if (!std.mem.startsWith(u8, formatted_full, header)) {
+            return .{ .ok = try self.gpa.dupe(u8, formatted_full) };
+        }
+        var inner = formatted_full[header.len..];
+        if (std.mem.endsWith(u8, inner, "}\n")) {
+            inner = inner[0 .. inner.len - 2];
+        } else if (std.mem.endsWith(u8, inner, "}")) {
+            inner = inner[0 .. inner.len - 1];
+        }
+
+        // Unindent one 4-space level cleanly
+        var out: Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        var it = std.mem.splitScalar(u8, inner, '\n');
+        var first = true;
+        while (it.next()) |line| {
+            if (!first) try out.writer.writeByte('\n');
+            first = false;
+            if (std.mem.startsWith(u8, line, "    ")) {
+                try out.writer.writeAll(line[4..]);
+            } else {
+                try out.writer.writeAll(line);
+            }
+        }
+        return .{ .ok = try out.toOwnedSlice() };
     }
 
     // ========================================================================
@@ -721,6 +937,17 @@ fn remapStderrChunk(
         try out.writer.writeAll(mapped);
     }
     return out.toOwnedSlice();
+}
+
+fn makeSimpleNamedError(gpa: std.mem.Allocator, ename_lit: []const u8, msg: []const u8) !wrapper.RemappedDiagnostics {
+    const ename = try gpa.dupe(u8, ename_lit);
+    errdefer gpa.free(ename);
+    const evalue = try gpa.dupe(u8, msg);
+    errdefer gpa.free(evalue);
+    const tb = try gpa.alloc([]u8, 1);
+    errdefer gpa.free(tb);
+    tb[0] = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ ename, evalue });
+    return .{ .ename = ename, .evalue = evalue, .traceback = tb };
 }
 
 fn makeInterruptedError(gpa: std.mem.Allocator) !wrapper.RemappedDiagnostics {
