@@ -1,4 +1,6 @@
-# Phase 0 Results: Measurement & Zig 0.17.1 `std` Exploration
+# 🔬 Phase 0 Results: Measurement & Zig 0.17.1 `std` Exploration
+
+> 📌 **Historical Baseline:** This document records the initial Phase 0 benchmarks and `tmpfs` discoveries that guided `zigkernel`'s architecture. For the shipped **`v1.0.0`** documentation, recipes, and full Phase 0 → `v1.0.0` benchmark progression, see [🏠 README](../../README.md), [📘 User Guide](../../doc/user.md), [👨‍🍳 Cookbook](../../doc/cookbook.md), and [🏗️ Architecture & Benchmarks](../../doc/architecture.md).
 
 ## 1. Environment Confirmed
 

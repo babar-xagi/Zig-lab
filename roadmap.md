@@ -1,8 +1,10 @@
 # ⚡ ZigKernel — Zig-First Native Jupyter Kernel Roadmap
 
-> 🧭 **Zig-First Architecture Plan**  
-> Target Toolchain: **Zig `0.17.1`** (confirmed via `zig version`)  
-> Fast-Path Platform: **Linux x86_64** (or **WSL2** on Windows)
+> 🧭 **Zig-First Architecture Plan — Shipped (`v1.0.0`, Phases 0–7 Complete)**  
+> Target Toolchain: **Zig `0.17.1`** (`0.17.x`, pinned in [`zigkernel/.zig-version`](zigkernel/.zig-version))  
+> Fast-Path Platform: **Linux x86_64** (or **WSL2** on Windows); cross-compiled for `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and `windows-x86_64`
+
+📚 **Documentation:** [🏠 README](README.md) · [📘 User Guide](doc/user.md) · [👨‍🍳 Cookbook](doc/cookbook.md) · [📖 CLI & API Reference](doc/cli-and-reference.md) · [🏗️ Architecture & Benchmarks](doc/architecture.md)
 
 ---
 
@@ -113,7 +115,7 @@ pub fn main(init: std.process.Init) !void {
   - Dedicated OS threads per socket/accept loop (`control` + `shell` + `hb` + `iopub` + `stdin`) with deterministic `shutdown()`-based teardown and zero memory leaks.
   - Cryptographically random UUIDv4 message IDs via `std.Io.randomSecure` and UTC ISO-8601 timestamps via `std.Io.Clock.real`.
 - [x] **Installer CLI**: Added `zigkernel --install` (plus `--dir`, `--version`, `--help`, `-f`) in `zigkernel/src/install.zig` and `zigkernel/src/main.zig`.
-- [ ] **Live JupyterLab & `jupyter_kernel_test` verification**: Verified via 11 Zig tests + independent Python ZMTP 3.1/Jupyter v5.5 protocol suite (`zigkernel/tests/test_phase1_protocol.py`); run `uv run jupyter lab` and `zigkernel/tests/test_jupyter_conformance.py` once JupyterLab + `jupyter-kernel-test` are synced via `uv`.
+- [x] **Live JupyterLab & `jupyter_kernel_test` verification**: Verified via 31 Zig unit/integration tests, independent Python ZMTP 3.1/Jupyter v5.5 protocol suite (`zigkernel/tests/test_phase1_protocol.py`), live JupyterLab interactive sessions (22+ cells), and upstream `jupyter_kernel_test` conformance (`9/9` active tests passing under `msgspec_v5` in `zigkernel/tests/test_jupyter_conformance.py`).
 
 > ✅ **Done when:** `jupyter lab` lists `"Zig"`, a cell returns an echo with `busy`/`idle`, and the `jupyter_kernel_test` basics pass (run through `uv`).
 
