@@ -13,7 +13,7 @@
 
 ## ✨ Key Features
 
-- ⚡ **Sub-50 ms Hot-Reload Loop:** Long-lived BSP incremental compiler daemon (`zig build -fincremental --listen=-`) on tmpfs (`/dev/shm`) + Linux sparse-aware `.so` copying + **~2.1 ms** zero-copy cached re-runs.
+- ⚡ **Sub-50 ms Hot-Reload Loop:** Long-lived incremental compiler daemon (`zig build-lib -fincremental --listen=-`) on tmpfs (`/dev/shm`) + Linux sparse-aware `.so` copying + **~2.1 ms** zero-copy cached re-runs.
 - 🧱 **Truly Pure-Zig Transport (Zero `libzmq`):** Built-in ZMTP 3.1/3.0 (`ROUTER`, `PUB`, `REP`) + constant-time HMAC-SHA256 Jupyter Messaging Protocol `v5.5` compiled into a single native executable.
 - 🧠 **Automatic Cross-Cell Session State:** `struct`, `enum`, `union`, `fn`, and comptime `const` persist across cells in `prelude.zig`; top-level `var` and runtime `const` persist in an isolated worker `SlotStore`, with trailing expression echoing (`Out[N]`).
 - 🛡️ **Memory-Safe Type Redefinition & Crash Isolation:** Redefining a struct transitively invalidates dependent variables (`StaleVariableError`, even for same-size structs) before compilation; runtime panics and `KeyboardInterrupt` kill only the isolated worker — `zigkernel` and your declarations survive.
@@ -49,6 +49,21 @@ zig build --summary all                 # or: zig build -Doptimize=safe
 ./zig-out/bin/zigkernel --check-zig     # verify Zig 0.17.x toolchain
 ./zig-out/bin/zigkernel --install       # register "Zig" kernel in Jupyter
 ```
+
+### Linux development with uv
+
+From the repository root, use the pinned Python 3.15.2 and Zig 0.17.1 together. The Linux kernel drives the incremental compiler directly, so stateful cells also work when the host disables filesystem notifications.
+
+```bash
+uv sync --frozen
+. .venv/bin/activate
+export PATH="$(python -c 'import ziglang; print(ziglang.__path__[0])'):$PATH"
+(cd zigkernel && zig build && zig build test && zig-out/bin/zigkernel --install)
+python -m unittest discover -s tests
+python zigkernel/tests/test_jupyter_conformance.py
+```
+
+Keep this shell active when launching JupyterLab. On slower machines, set `ZIGKERNEL_TEST_TIMEOUT=240` for the Phase 5 suite and CI benchmark to allow cold release builds to finish. This changes the shell socket timeout only. The latency budgets are unchanged.
 
 ### Launch JupyterLab
 
@@ -123,7 +138,7 @@ JupyterLab / jupyter_client
   ▼
 zigkernel (Supervisor Binary)
   │  std.zig.Ast session engine · line remapper · in-process completion/hover
-  ├─► Compiler Daemon  (zig build -fincremental --listen=- --debounce 2 on /dev/shm)
+  ├─► Compiler Daemon  (zig build-lib -fincremental --listen=- on /dev/shm)
   │     └─► Sparse-copies (local_cache) .so -> loaded/session_gen_<N>.so
   │         + Isolated release/ build-lib for %%release [fast|safe|small]
   └─► zigkernel --worker (Isolated Subprocess)
@@ -179,7 +194,7 @@ Zig-lab/
 ├── .github/workflows/        # CI (ci.yml) & 5-platform ReleaseSafe distribution (release.yml)
 ├── experiments/phase0/       # Phase 0 compiler benchmarks & hot-reload prototype
 ├── roadmap.md                # Full Phase 0-7 engineering roadmap & milestone log
-└── src/zig_jupyter_kernel/   # 🐍 Legacy Python prototype (v0.7.0, Zig 0.16.0)
+└── src/zig_jupyter_kernel/   # 🐍 Legacy Python prototype (v0.7.0, Zig 0.17.1)
 ```
 
 ---
@@ -191,6 +206,6 @@ Zig-lab/
 | [📘 User Guide (`doc/user.md`)](doc/user.md) | Installing `zigkernel`, verifying Zig `0.17.x`, launching JupyterLab, and running all test suites |
 | [👨‍🍳 Cookbook (`doc/cookbook.md`)](doc/cookbook.md) | Copy-paste notebook recipes: session state, rich MIME, pure-Zig PNGs, `%%release`, `stdin`, and mini-project |
 | [📖 CLI & API Reference (`doc/cli-and-reference.md`)](doc/cli-and-reference.md) | Every CLI flag, env var, magic, `rt.*` signature, error name, and troubleshooting fix |
-| [🏗️ Architecture & Benchmarks (`doc/architecture.md`)](doc/architecture.md) | Deep dive into pure-Zig ZMTP, BSP daemon, sparse `.so` copy, worker fences, and benchmark tables |
+| [🏗️ Architecture & Benchmarks (`doc/architecture.md`)](doc/architecture.md) | Deep dive into pure-Zig ZMTP, compiler daemon, sparse `.so` copy, worker fences, and benchmark tables |
 | [🗺️ Roadmap (`roadmap.md`)](roadmap.md) | Full Phase 0–7 engineering checklist and Stretch Goals |
 | [🔬 Phase 0 Results (`experiments/phase0/RESULTS.md`)](experiments/phase0/RESULTS.md) | Original Zig `0.17.1` compiler & `tmpfs` benchmark investigation |

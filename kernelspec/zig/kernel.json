@@ -4,7 +4,7 @@
     "-f",
     "{connection_file}"
   ],
-  "display_name": "ZigLab (Zig 0.16)",
+  "display_name": "ZigLab (Zig 0.17)",
   "language": "zig",
   "interrupt_mode": "signal"
 }

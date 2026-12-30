@@ -411,7 +411,7 @@ rt.displayText("Shorthand for text/plain display");
 
 ## 🚀 Chapter 5: Profiling, `%%release` Speedups & `%flags`
 
-Normal cells compile in **Debug** mode via the warm incremental BSP daemon for **~45 ms** edit-to-result latency. When a single cell has heavy compute, use `%%release` without disturbing your warm Debug daemon!
+Normal cells compile in **Debug** mode via the warm incremental compiler daemon for **~45 ms** edit-to-result latency. When a single cell has heavy compute, use `%%release` without disturbing your warm Debug daemon!
 
 ### 5.1 Stage-by-Stage Timing (`%%time` & `%time`)
 
@@ -475,7 +475,7 @@ acc
 
 > [!TIP]
 > - Re-running Cell 5 without changes hits the **release `.so` cache** (`cache=hit`, `compile: 0.00 ms`)!
-> - Running a normal Debug cell right after Cell 5 stays at **~35–45 ms** because the Debug BSP daemon was never invalidated.
+> - Running a normal Debug cell right after Cell 5 stays at **~35–45 ms** because the Debug compiler daemon was never invalidated.
 
 ### 5.3 Configuring Session Compiler Flags (`%flags`)
 

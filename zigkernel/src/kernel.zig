@@ -1,7 +1,7 @@
 //! Phase 3 Native Zig Hot-Reload Jupyter Kernel runtime.
 //!
 //! Supervises the 5 Jupyter ZMTP sockets (`shell`, `control`, `stdin`, `iopub`, `hb`),
-//! authenticates wire frames with HMAC-SHA256, drives the incremental BSP compiler daemon
+//! authenticates wire frames with HMAC-SHA256, drives the incremental compiler daemon
 //! and isolated hot-reload worker (`executor.zig`), streams `stdout`/`stderr`/`display_data`
 //! live over `iopub`, maps compile/runtime error line numbers, checks completeness via
 //! `std.zig.Ast`, and terminates active work immediately upon `interrupt_request`.

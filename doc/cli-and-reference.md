@@ -21,7 +21,7 @@ zigkernel [OPTIONS] <connection_file>
 | `--dir <path>` | path | Custom Jupyter kernels directory used with `--install` (e.g. `--install --dir /tmp/test-kernels`). |
 | `--zig <path>` | path | Override automatic Zig compiler discovery with an explicit `zig` binary path. |
 | `--allow-unknown-zig` | — | Bypass the startup `0.17.x` version guard (use only when intentionally testing an unverified Zig release). |
-| `--no-hotreload` | — | Disable the incremental BSP daemon & worker; fall back to Phase 2 stateless `zig build-exe` mode. |
+| `--no-hotreload` | — | Disable the incremental compiler daemon & worker; fall back to Phase 2 stateless `zig build-exe` mode. |
 | `--version` / `-v` | — | Print `zigkernel 1.0.0 (Jupyter protocol 5.5, Zig 0.17.1)`. |
 | `--help` / `-h` | — | Display CLI usage help. |
 | `--worker <port> <token>` | internal | Internal flag used by `zigkernel` when spawning its isolated worker subprocess (not invoked manually). |
@@ -55,7 +55,7 @@ zigkernel [OPTIONS] <connection_file>
 
 | Platform | Default `--install` Kernelspec Path | Default Hot-Reload Mode | Session Temp Directory |
 | :--- | :--- | :--- | :--- |
-| **Linux / WSL2** | `$XDG_DATA_HOME/jupyter/kernels/zig/kernel.json` or `~/.local/share/jupyter/kernels/zig/kernel.json` | **Enabled** (incremental BSP daemon + worker) | `/dev/shm/zigkernel-<id>` (fallback `/tmp/zigkernel-<id>`) |
+| **Linux / WSL2** | `$XDG_DATA_HOME/jupyter/kernels/zig/kernel.json` or `~/.local/share/jupyter/kernels/zig/kernel.json` | **Enabled** (incremental compiler daemon + worker) | `/dev/shm/zigkernel-<id>` (fallback `/tmp/zigkernel-<id>`) |
 | **macOS** | `~/Library/Jupyter/kernels/zig/kernel.json` | Stateless (`--no-hotreload` default) | `/tmp/zigkernel-<id>` |
 | **Windows** | `%APPDATA%\jupyter\kernels\zig\kernel.json` | Stateless (`--no-hotreload` default) | `%TEMP%\zigkernel-<id>` |
 
@@ -159,8 +159,8 @@ Every wrapped cell automatically imports `const std = @import("std");` and `cons
 | :--- | :--- | :--- |
 | `error: Unsupported Zig version '0.16.0'...` | Active `zig` on `PATH` is not `0.17.x`. | Install Zig `0.17.1`, add it to `PATH` (or pass `--zig /path/to/zig` / `ZIG=/path/to/zig`), then verify with `./zigkernel --check-zig`. |
 | `error: Failed to execute Zig compiler 'zig': FileNotFound` | `~/.local/bin` is not in `PATH` when JupyterLab launches. | Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile, or verify `~/.local/bin/zig` exists (`zigkernel` also checks `$HOME/.local/bin/zig` automatically). |
-| JupyterLab shows `"ZigLab (Zig 0.16)"` instead of `"Zig"` | Legacy Python kernelspec is selected instead of native `zigkernel`. | Run `./zigkernel/zig-out/bin/zigkernel --install` and choose **"Zig"** in the JupyterLab launcher. |
+| JupyterLab shows `"ZigLab (Zig 0.17)"` instead of `"Zig"` | Legacy Python kernelspec is selected instead of native `zigkernel`. | Run `./zigkernel/zig-out/bin/zigkernel --install` and choose **"Zig"** in the JupyterLab launcher. |
 | `StaleVariableError: Stale variable 'p'...` | You redefined a `struct`/`enum`/`union` that `p` depends on (or the worker restarted after a panic/interrupt). | Re-initialize the variable (`var p = ...;`) or run `%reset` to start fresh. |
 | `error.StdinNotAllowed` from `rt.input` | Cell executed in non-interactive mode (`allow_stdin=false`, e.g., `nbconvert` or headless test). | Handle `error.StdinNotAllowed` with a fallback default (see [Cookbook §7.3](cookbook.md#73-graceful-error-handling-for-inputerror)). |
-| First cell takes ~1.8 s | One-time Zig `std` + BSP compiler daemon warmup for the new kernel session. | Normal! Subsequent edits run in **~35–50 ms** and identical re-runs in **~2 ms**. |
+| First cell takes ~1.8 s | One-time Zig `std` + compiler daemon warmup for the new kernel session. | Normal! Subsequent edits run in **~35–50 ms** and identical re-runs in **~2 ms**. |
 | Leftover `/dev/shm/zigkernel-*` after `SIGKILL` to Jupyter itself | Kernel was hard-killed without receiving `shutdown_request`. | Safe to clean anytime with `rm -rf /dev/shm/zigkernel-* /tmp/zigkernel-*`. |

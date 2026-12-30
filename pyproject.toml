@@ -8,7 +8,7 @@ dependencies = [
     "ipykernel>=7.3.0",
     "jupyter-client>=8.10.0",
     "jupyterlab>=4.6.4",
-    "ziglang==0.16.0",
+    "ziglang==0.17.1",
 ]
 
 [project.scripts]
@@ -20,3 +20,8 @@ requires = [
     "uv_build>=0.12.19,<0.13.0",
 ]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "jupyter-kernel-test>=0.7.0",
+]

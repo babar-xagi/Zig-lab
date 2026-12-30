@@ -23,7 +23,7 @@ class ZigKernel(Kernel):
     implementation_version = "0.7.0"
 
     language = "zig"
-    language_version = "0.16.0"
+    language_version = "0.17.1"
 
     banner = "Zig Jupyter Kernel 0.7.0"
 

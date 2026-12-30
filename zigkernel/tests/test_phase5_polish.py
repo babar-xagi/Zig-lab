@@ -93,6 +93,8 @@ class Phase5PolishTests(unittest.TestCase):
         iopub.subscribe(b"")
         # Shell and Stdin share the same ZMTP identity per Jupyter Messaging Spec v5.5!
         shell = connect_retry(ports["shell"], b"DEALER", b"p5-client")
+        # Cold LLVM release builds can exceed the socket default on shared runners.
+        shell.sock.settimeout(float(os.environ.get("ZIGKERNEL_TEST_TIMEOUT", "45")))
         stdin_sock = connect_retry(ports["stdin"], b"DEALER", b"p5-client")
         control = connect_retry(ports["control"], b"DEALER", b"p5-ctrl")
         time.sleep(0.05)

@@ -64,6 +64,21 @@ class ZigKernelConformanceTests(jkt.KernelTests):
         {"code": 'rt.displaySvg("<svg width=\\"10\\" height=\\"10\\"></svg>");', "mime": "image/svg+xml"},
     ]
 
+    def test_stateful_updates(self):
+        """Verify consecutive edits through the registered Jupyter kernel."""
+        self.flush_channels()
+        for code, expected in [
+            ("var notebook_count: i32 = 39;", None),
+            ("notebook_count += 1;\nnotebook_count", "40"),
+            ("notebook_count += 2;\nnotebook_count", "42"),
+        ]:
+            reply, outputs = self.execute_helper(code=code)
+            self.assertEqual(reply["content"]["status"], "ok", reply["content"])
+            if expected is not None:
+                results = [m["content"]["data"]["text/plain"] for m in outputs
+                           if m["msg_type"] == "execute_result"]
+                self.assertEqual(results, [expected])
+
     code_inspect_sample = "rt.displayPng"
 
 

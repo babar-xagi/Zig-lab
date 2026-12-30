@@ -19,7 +19,7 @@
 | **Phase 0** — Measure & Prototype | ✅ Complete | Zig `0.17.1` benchmarks & sparse-copy `.so` hot-reload prototype (`26.5–37.4 ms` post-edit). |
 | **Phase 1 & 6** — Pure-Zig ZMTP Protocol | ✅ Complete | Native ZMTP 3.1/3.0 transport (`zmq.zig`, zero `libzmq` C dep), Jupyter Protocol `5.5`, HMAC-SHA256, `--install`. |
 | **Phase 2** — Execution & Line Mapping | ✅ Complete | AST wrapping & `is_complete_request`, live concurrent `stdout`/`stderr`, exact error line maps, `--no-hotreload`. |
-| **Phase 3** — Hot-Reload Core | ✅ Complete | Long-lived BSP incremental daemon (`--listen=-`), sparse `.so` copy, isolated `--worker`, auto-respawn on crash/SIGKILL. |
+| **Phase 3** — Hot-Reload Core | ✅ Complete | Long-lived incremental daemon (`--listen=-`), sparse `.so` copy, isolated `--worker`, auto-respawn on crash/SIGKILL. |
 | **Phase 4** — AST Session State | ✅ Complete | Persistent `prelude.zig` declarations & worker `var`/runtime-`const` slots, transitive `StaleVariableError`, `Out[N]` echo, `%vars`/`%reset`. |
 | **Phase 5** — Jupyter Polish | ✅ Complete | Rich MIME (HTML/MD/SVG/JSON/LaTeX/PNG), ~1.2 ms AST Tab completion & hover docs, `%%release`, `%%time`, `%flags`, `%fmt`/`%%fmt`, live `stdin`. |
 | **Phase 7** — Ship & Maintain (`v1.0.0`) | ✅ Complete | Pinned `.zig-version` (`0.17.1`) guard, `--check-zig`/`--doctor`, upstream `jupyter_kernel_test`, golden/ship & CI benchmarks, 5-OS release automation. |
@@ -36,7 +36,7 @@
 | :--- | :--- | :--- |
 | **Zig** | Building & running `zigkernel` (compiling notebook cells) | **`0.17.1`** (`0.17.x`) |
 | **JupyterLab** (or `uv`) | Interactive notebook UI & upstream conformance tests | JupyterLab 4 + `uv 0.13+` |
-| **Python 3** | Running the zero-dep verification & benchmark suites | Python `3.10+` (tested on `3.14.4`) |
+| **Python 3** | Running the zero-dep verification & benchmark suites | Python `3.10+` (tested on `3.15.2`) |
 
 Ensure your local bin folder is on `PATH`:
 
@@ -44,12 +44,12 @@ Ensure your local bin folder is on `PATH`:
 export PATH="$HOME/.local/bin:$PATH"
 zig version       # 0.17.1 (needs Zig 0.17.x)
 uv --version      # 0.13.10
-python3 --version # 3.14.4
+python3 --version # 3.15.2
 ```
 
 ### 🖥️ Platform Support
 
-- **Linux (`x86_64` / `aarch64`) & Windows WSL2:** Full fast path — hot-reload incremental BSP daemon + isolated worker + `/dev/shm` sparse `.so` copy (**~45 ms** live edits, **~2.1 ms** cached re-runs).
+- **Linux (`x86_64` / `aarch64`) & Windows WSL2:** Full fast path — hot-reload incremental compiler daemon + isolated worker + `/dev/shm` sparse `.so` copy (**~45 ms** live edits, **~2.1 ms** cached re-runs).
 - **macOS (`aarch64` / `x86_64`) & Windows (`x86_64`):** Native prebuilt binaries & source builds supported; defaults to stateless `zig build-exe` mode while Zig's incremental watch linker matures on non-Linux hosts.
 
 ---
@@ -115,7 +115,7 @@ Start JupyterLab with `uv` (or your existing Jupyter installation):
 uv run --with jupyterlab jupyter lab
 ```
 
-In the JupyterLab Launcher, select the **"Zig"** kernel *(not the legacy `"ZigLab (Zig 0.16)"` kernel)*.
+In the JupyterLab Launcher, select the **"Zig"** kernel *(not the legacy `"ZigLab (Zig 0.17)"` kernel)*.
 
 Try these 5 quick cells to experience the core workflow immediately:
 
@@ -243,9 +243,9 @@ Recorded historical results are in [`experiments/phase0/RESULTS.md`](../experime
 
 ---
 
-## 7. 🐍 Legacy Python Prototype (`v0.7.0`, Zig `0.16.0`)
+## 7. 🐍 Legacy Python Prototype (`v0.7.0`, Zig `0.17.1`)
 
-The original Python-based prototype (`"ZigLab (Zig 0.16)"`) remains available under `src/zig_jupyter_kernel/` via `pyproject.toml` (`ziglang==0.16.0`, `ipykernel`, `jupyterlab`):
+The original Python-based prototype (`"ZigLab (Zig 0.17)"`) remains available under `src/zig_jupyter_kernel/` via `pyproject.toml` (`ziglang==0.17.1`, `ipykernel`, `jupyterlab`):
 
 ```bash
 uv sync

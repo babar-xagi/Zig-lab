@@ -26,13 +26,13 @@
 │  • wrapper.zig      AST completeness + cell.zig/prelude.zig line maps   │
 │  • intellisense.zig Sub-2 ms AST Tab completion & Shift+Tab hover docs  │
 └──────────────────┬───────────────────────────────────┬──────────────────┘
-                   │ stdio BSP (--listen=-)            │ authenticated loopback TCP
+                   │ stdio IPC (--listen=-)            │ authenticated loopback TCP
                    │ + atomic file renames on tmpfs    │ + stdout/stderr pipes
                    ▼                                   ▼
 ┌──────────────────────────────────────┐ ┌──────────────────────────────────────┐
 │  Compiler Daemon (child process)     │ │  zigkernel --worker (child process)  │
-│  zig build -fincremental             │ │  • Loads unique session_gen_<N>.so   │
-│    --listen=- --debounce 2           │ │    via std.DynLib (never dlclose!)   │
+│  zig build-lib -fincremental         │ │  • Loads unique session_gen_<N>.so   │
+│    --listen=-                        │ │    via std.DynLib (never dlclose!)   │
 │  • Pre-warms in background at boot   │ │  • Holds live SlotStore across cells │
 │  • Rebuilds ONLY cell.zig/prelude    │ │  • Streams stdout/stderr/MIME/stdin  │
 │  • Isolated release/ dir for         │ │  • 28-byte fence tokens guarantee    │
@@ -53,7 +53,7 @@
 | [`protocol.zig`](../zigkernel/src/protocol.zig) | Jupyter Messaging Protocol `v5.5` wire framing (`<IDS|MSG>`), constant-time HMAC-SHA256 signing/verification, UUIDv4 (`io.randomSecure`), UTC ISO-8601 timestamps, JSON schemas including native `application/json` display bundles. |
 | [`kernel.zig`](../zigkernel/src/kernel.zig) | Multi-threaded 5-socket event server (`shell`, `control`, `stdin`, `iopub`, `hb`), execution counter, `busy`/`idle` lifecycle, live `interrupt_request` & `stdin` coordination, clean `shutdown_request` teardown. |
 | [`executor.zig`](../zigkernel/src/executor.zig) | Top-level cell orchestration: invokes `SessionState`, routes Debug vs `%%release` builds to `CompilerDaemon`, executes `.so` in `WorkerSupervisor`, handles `%fmt`/`%%fmt`, and provides `--no-hotreload` Phase 2 stateless fallback. |
-| [`compiler.zig`](../zigkernel/src/compiler.zig) | **Single compiler-facing module:** pinned `.zig-version` embed & `0.17.x` version check, `resolveZigExecutable`, long-lived BSP daemon (`std.zig.Client` / `--listen=-`), Linux sparse `.so` copying, `%flags` reconfiguration, and isolated `%%release` `zig build-lib` builds. |
+| [`compiler.zig`](../zigkernel/src/compiler.zig) | **Single compiler-facing module:** pinned `.zig-version` embed & `0.17.x` version check, `resolveZigExecutable`, long-lived compiler daemon (`std.zig.Client` / `--listen=-`), Linux sparse `.so` copying, `%flags` reconfiguration, and isolated `%%release` `zig build-lib` builds. |
 | [`session.zig`](../zigkernel/src/session.zig) | In-process `std.zig.Ast` & `std.zig.Tokenizer` engine: classifies magics/declarations/statements/mixed cells, renders `prelude.zig` + `PreludeLineSpan` origins, tracks transitive stale variables, wraps trailing expressions in `rt.show(...)`, and commits/rolls back transactions. |
 | [`wrapper.zig`](../zigkernel/src/wrapper.zig) | Standalone/wrapped cell framing (`header_lines = 2`), AST-based `is_complete_request`, and exact `cell.zig:<line>:<col>:` + current-cell `prelude.zig` diagnostic remapping (with `-4` column adjustment for auto-prepended `pub `). |
 | [`worker.zig`](../zigkernel/src/worker.zig) | Isolated `--worker` process & `WorkerSupervisor`: authenticated loopback TCP control frames, `SlotStore`, `std.DynLib` loading (never `dlclose`), 28-byte stdout/stderr fence scanning, Linux `pidfd_send_signal` interrupts, and auto-respawn. |
@@ -65,13 +65,13 @@
 
 ## 3. ⚡ Deep Engineering Optimizations Behind the Speed
 
-### 3.1 Long-Lived BSP Compiler Daemon (`--listen=-` + `--debounce 2`)
-One-shot `zig build -fincremental` spends **~525 ms** per edit just cold-starting the compiler and reloading state. Keeping one `zig build -fincremental --listen=- --debounce 2` daemon alive per session drops incremental rebuilds to **~20–35 ms** and compile-error detection to **~18–25 ms**.
+### 3.1 Persistent incremental compiler
 
-At startup, `zigkernel` binds all 5 Jupyter sockets immediately (**~67 ms** to `kernel_info_reply`) while pre-warming the compiler daemon on a background thread.
+Each Linux kernel session starts one `zig build-lib -dynamic -fincremental --listen=-` process in the background. After writing the cell and any changed declarations, the kernel sends one `update` message over stdin. The compiler retains its incremental state between requests. This works in containers that deny `fanotify_init` and avoids waiting for filesystem notifications.
 
-### 3.2 Bypassing `zig-out/` on `tmpfs` (Stale-Artifact Bug Prevention)
-During Phase 0 we discovered a subtle Linux `tmpfs` pitfall: `zig build -fincremental` updates `.zig-cache/o/<digest>/libsession.so` while keeping file size and `st_mtime_ns` identical, causing `InstallArtifact`'s `Dir.updateFile` to skip updating `zig-out/lib/libsession.so`. `compiler.zig` bypasses `zig-out/` completely and reads the exact `(local_cache)` `.so` path reported directly in BSP `bsp_step_completed.generated_files`.
+### 3.2 Loading the current artifact
+
+The compiler reports an `emit_digest` identifying `.zig-cache/o/<digest>/libsession.so`. An empty `error_bundle` completes a successful update. The kernel copies the library to a unique generation before loading it. On compilation failure it remaps diagnostics to the notebook cell and keeps the previous session declarations.
 
 ### 3.3 Sparse-Aware `.so` Copy (`SEEK_DATA` / `SEEK_HOLE` + `copy_file_range`)
 Incremental Zig ELF shared libraries on Linux are heavily sparse (**~13.0 MiB** apparent size, only **~5.1 MiB** allocated data blocks). Copying with Linux `lseek(SEEK_DATA / SEEK_HOLE)` + `copy_file_range` cuts `.so` generation copy time by **~8×** (from ~27 ms down to **~3 ms**).
@@ -83,7 +83,7 @@ When a cell's SHA-256 `(prelude_source, cell_source)` matches the previous succe
 User cells write directly to OS `stdout`/`stderr` pipes (via `std.debug.print` or `std.Io.File.stdout()`) AND via C-ABI control frames (`rt.print`, `rt.display*`). After every `zk_run` call returns, the worker flushes stdio and writes a random 28-byte per-cell fence token (`\x00\x1fZKFENCE!<16-hex>\x1f\x00`) to both `stdout` and `stderr`. The supervisor drains pipe readers until both fences arrive before sending `execute_reply`, eliminating race conditions where late output leaks into the next cell.
 
 ### 3.6 Isolated `%%release` Without Invalidating the Debug Daemon
-`%%release [fast|safe|small]` compiles in a separate `<session_dir>/release/` directory using `zig build-lib -dynamic -fPIC -lc -O <mode>` directly into `loaded/session_gen_<N>.so`. The warm Debug BSP daemon never sees a file change, so returning to normal Debug editing immediately stays at **~35–45 ms**.
+`%%release [fast|safe|small]` compiles in a separate `<session_dir>/release/` directory using `zig build-lib -dynamic -fPIC -lc -O <mode>` directly into `loaded/session_gen_<N>.so`. The warm Debug compiler daemon never sees a file change, so returning to normal Debug editing immediately stays at **~35–45 ms**.
 
 ---
 

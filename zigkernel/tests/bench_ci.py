@@ -118,6 +118,8 @@ def run_benchmarks(exe_path: Path) -> dict:
         iopub = connect_retry(ports["iopub"], b"SUB")
         iopub.subscribe(b"")
         shell = connect_retry(ports["shell"], b"DEALER", b"bench-client")
+        # Cold LLVM release builds can exceed the socket default on shared runners.
+        shell.sock.settimeout(float(os.environ.get("ZIGKERNEL_TEST_TIMEOUT", "45")))
         control = connect_retry(ports["control"], b"DEALER", b"bench-ctrl")
         time.sleep(0.03)
 

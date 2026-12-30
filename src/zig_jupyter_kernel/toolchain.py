@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 
-EXPECTED_ZIG_VERSION = "0.16.0"
+EXPECTED_ZIG_VERSION = "0.17.1"
 
 
 def bundled_zig_available() -> bool:

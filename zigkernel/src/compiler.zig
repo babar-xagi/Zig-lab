@@ -1,7 +1,6 @@
-//! Phase 3 Long-Lived Incremental Compiler Daemon (`zig build -fincremental --listen=-`).
+//! Phase 3 Long-Lived Incremental Compiler Daemon (`zig build-lib -fincremental --listen=-`).
 //!
 //! Manages a persistent session workspace on tmpfs (`/dev/shm` or `/tmp`) containing:
-//!   - `build.zig`     — builds `session.zig` as a dynamic library (`libsession.so`)
 //!   - `kernel_rt.zig` — embedded directly via `@embedFile` (single ABI source of truth)
 //!   - `session.zig`   — generated once and never changes; exports `zk_run(*const rt.Host)`
 //!   - `prelude.zig`   — accumulated declarations (stub in Phase 3; expanded in Phase 4)
@@ -192,38 +191,6 @@ pub fn verifyZigVersion(
         },
     };
 }
-
-const generated_build_zig =
-    \\const std = @import("std");
-    \\
-    \\pub fn build(b: *std.Build) void {
-    \\    const target = b.standardTargetOptions(.{});
-    \\    const optimize = b.standardOptimizeOption(.{});
-    \\
-    \\    const rt_mod = b.createModule(.{
-    \\        .root_source_file = b.path("kernel_rt.zig"),
-    \\        .target = target,
-    \\        .optimize = optimize,
-    \\    });
-    \\
-    \\    const root_mod = b.createModule(.{
-    \\        .root_source_file = b.path("session.zig"),
-    \\        .target = target,
-    \\        .optimize = optimize,
-    \\        .link_libc = true,
-    \\    });
-    \\    root_mod.addImport("kernel_rt", rt_mod);
-    \\
-    \\    const lib = b.addLibrary(.{
-    \\        .linkage = .dynamic,
-    \\        .name = "session",
-    \\        .root_module = root_mod,
-    \\    });
-    \\
-    \\    b.installArtifact(lib);
-    \\}
-    \\
-;
 
 const generated_session_zig =
     \\const std = @import("std");
@@ -452,7 +419,7 @@ pub const CompilerConfig = struct {
             any_extra = true;
         }
         if (self.cpu) |s| {
-            try out.writer.print(" -Dcpu={s}", .{s});
+            try out.writer.print(" -mcpu={s}", .{s});
             any_extra = true;
         }
         if (!any_extra) {
@@ -521,7 +488,6 @@ pub const BuildResult = union(enum) {
 
 const RawBuildOutcome = struct {
     succeeded: bool,
-    failed: bool,
     artifact_sub_path: ?[]u8,
     error_text: []u8,
 
@@ -557,7 +523,7 @@ const DaemonProcess = struct {
             owned_args.deinit(gpa);
         }
 
-        try argv_list.appendSlice(gpa, &.{ zig_exe, "build", "-fincremental", "--listen=-", "--debounce", "2" });
+        try argv_list.appendSlice(gpa, &.{ zig_exe, "build-lib", "-dynamic", "-lc", "-fincremental", "--listen=-", "--cache-dir", ".zig-cache", "--name", "session" });
         if (cfg.reference_trace) |rt_flag| {
             try argv_list.append(gpa, rt_flag);
         }
@@ -566,11 +532,12 @@ const DaemonProcess = struct {
             try argv_list.append(gpa, el);
         }
         if (cfg.cpu) |cpu| {
-            const dcpu = try std.fmt.allocPrint(gpa, "-Dcpu={s}", .{cpu});
+            const dcpu = try std.fmt.allocPrint(gpa, "-mcpu={s}", .{cpu});
             try owned_args.append(gpa, dcpu);
             try argv_list.append(gpa, dcpu);
         }
 
+        try argv_list.appendSlice(gpa, &.{ "--dep", "kernel_rt", "-Mroot=session.zig", "-Mkernel_rt=kernel_rt.zig" });
         var child = try std.process.spawn(io, .{
             .argv = argv_list.items,
             .cwd = .{ .dir = session_dir },
@@ -669,6 +636,7 @@ pub const CompilerDaemon = struct {
     release_pidfd: ?std.posix.fd_t = null,
 
     proc: ?*DaemonProcess = null,
+
     warmup_thread: ?std.Thread = null,
     warmup_err: ?[]u8 = null,
 
@@ -719,7 +687,7 @@ pub const CompilerDaemon = struct {
         errdefer gpa.free(copy_scratch);
 
         // Scaffold the 5 fixed session workspace files once.
-        try atomicWriteFile(session_dir, io, "build.zig", generated_build_zig);
+
         try atomicWriteFile(session_dir, io, "kernel_rt.zig", embedded_kernel_rt);
         try atomicWriteFile(session_dir, io, "session.zig", generated_session_zig);
         try atomicWriteFile(session_dir, io, "prelude.zig", initial_prelude_zig);
@@ -915,7 +883,7 @@ pub const CompilerDaemon = struct {
     fn startAndWarmup(self: *CompilerDaemon) !void {
         if (self.stopping.load(.acquire)) return error.Stopping;
 
-        // Ensure prelude.zig and cell.zig start clean before initial watch build so respawn always warms up cleanly.
+        // Ensure prelude.zig and cell.zig start clean before initial build so respawn always warms up cleanly.
         try atomicWriteFile(self.session_dir, self.io, "prelude.zig", initial_prelude_zig);
         self.last_prelude_hash = sha256(initial_prelude_zig);
         try atomicWriteFile(self.session_dir, self.io, "cell.zig", initial_cell_zig);
@@ -939,44 +907,16 @@ pub const CompilerDaemon = struct {
 
         var c = p.client();
 
-        // 1. BSP Handshake
-        const hs_hdr = try c.receiveMessage();
-        if (hs_hdr.tag != .bsp_handshake) return error.UnexpectedBspHandshake;
-        const hs_body = try c.in.readAllocAll(self.gpa, hs_hdr.bytes_len);
-        defer self.gpa.free(hs_body);
-        var hs_r: Io.Reader = .fixed(hs_body);
-        const hs = try hs_r.takeStruct(Server.Message.Handshake, .little);
-        if (!hs.flags.file_system_watch_supported) return error.WatchNotSupported;
-
-        // 2. BSP Configuration -> default step
-        const cfg_hdr = try c.receiveMessage();
-        if (cfg_hdr.tag != .bsp_configuration) return error.UnexpectedBspConfig;
-        const cfg_path = try c.in.readAllocAll(self.gpa, cfg_hdr.bytes_len);
-        defer self.gpa.free(cfg_path);
-        const default_step = try readDefaultStep(self.io, self.session_dir, cfg_path);
-
-        // 3. Trigger initial pre-warm build with filesystem watch enabled
-        try c.serveBuildSteps(&.{default_step}, .{ .watch = true });
-        var initial = try waitForBuildComplete(self.gpa, &c);
+        var initial = try self.rebuild(&c);
         defer initial.deinit(self.gpa);
 
         if (!initial.succeeded) {
             return error.WarmupBuildFailed;
         }
 
-        if (initial.artifact_sub_path) |art| {
-            const duped = try self.gpa.dupe(u8, art);
-            if (self.latest_artifact_rel) |old| self.gpa.free(old);
-            self.latest_artifact_rel = duped;
-        }
-
-        // Zig 0.17.1 `Maker.zig` emits the initial `bsp_build_completed` BEFORE calling
-        // `Watch.init()` + `updateWatch()` (`fanotify_init`/`fanotify_mark`). Wait briefly
-        // on this background warmup thread so the kernel fanotify watch is 100% armed before
-        // the first user cell overwrites `cell.zig`. (Subsequent rebuilds keep fanotify armed.)
-        if (!self.stopping.load(.acquire)) {
-            self.io.sleep(.fromMilliseconds(50), .awake) catch {};
-        }
+        if (self.latest_artifact_rel) |old| self.gpa.free(old);
+        self.latest_artifact_rel = initial.artifact_sub_path;
+        initial.artifact_sub_path = null;
 
         self.proc = p;
         self.has_last_build = true;
@@ -999,12 +939,15 @@ pub const CompilerDaemon = struct {
         try self.startAndWarmup();
     }
 
+    fn rebuild(self: *CompilerDaemon, c: *const Client) !RawBuildOutcome {
+        try c.serveBodylessMessage(.update);
+        return waitForBuildComplete(self.gpa, c);
+    }
+
     /// Incrementally build `cell_source` (and atomically sync `prelude_source` if modified)
     /// producing a unique sparse-copied `.so` path ready for `dlopen`.
     ///
-    /// Writing `prelude.zig` ONLY inside this method (paired back-to-back with `cell.zig` under
-    /// `--debounce 2`) guarantees a strict 1:1 lockstep with `bsp_build_completed` and zero
-    /// spurious background rebuilds on rollback or `%reset`.
+    /// Request a build only after both sources are in place.
     pub fn buildCellWithPrelude(
         self: *CompilerDaemon,
         cell_source: []const u8,
@@ -1056,7 +999,7 @@ pub const CompilerDaemon = struct {
             }
         }
 
-        // Write temp files first, then commit renames back-to-back (<5 us apart) inside the 2 ms debounce window.
+        // Publish all changed sources before sending one update to the compiler.
         var attempt: usize = 0;
         while (attempt < 2) : (attempt += 1) {
             const t_build0 = Io.Clock.Timestamp.now(self.io, .awake);
@@ -1069,7 +1012,7 @@ pub const CompilerDaemon = struct {
             }
 
             var c = self.proc.?.client();
-            var outcome = waitForBuildComplete(self.gpa, &c) catch |err| {
+            var outcome = self.rebuild(&c) catch |err| {
                 const tail = if (self.proc) |p| p.copyStderrTail(self.gpa, self.io) catch null else null;
                 defer if (tail) |t| self.gpa.free(t);
 
@@ -1127,13 +1070,11 @@ pub const CompilerDaemon = struct {
                 self.last_error_text = null;
             }
 
-            if (outcome.artifact_sub_path) |art| {
-                const duped = try self.gpa.dupe(u8, art);
-                if (self.latest_artifact_rel) |old| self.gpa.free(old);
-                self.latest_artifact_rel = duped;
-            }
+            if (self.latest_artifact_rel) |old| self.gpa.free(old);
+            self.latest_artifact_rel = outcome.artifact_sub_path;
+            outcome.artifact_sub_path = null;
 
-            const art_rel = self.latest_artifact_rel orelse "zig-out/lib/libsession.so";
+            const art_rel = self.latest_artifact_rel orelse return error.MissingArtifact;
             return self.copyArtifactToUniqueGen(art_rel, build_ns, false);
         }
 
@@ -1149,7 +1090,7 @@ pub const CompilerDaemon = struct {
     }
 
     /// Inspect or update session compiler flags (`%flags`).
-    /// Only tears down the warm Debug BSP daemon if daemon-affecting flags actually changed!
+    /// Only tears down the warm Debug compiler daemon if daemon-affecting flags actually changed!
     pub fn reconfigureFlags(self: *CompilerDaemon, args_str: []const u8) !FlagUpdateResult {
         const trimmed = std.mem.trim(u8, args_str, " \t\r\n");
         if (trimmed.len == 0) {
@@ -1276,7 +1217,7 @@ pub const CompilerDaemon = struct {
     }
 
     /// Build an isolated optimized shared library (`%%release [fast|safe|small]` or `%flags -Doptimize=...`)
-    /// directly into `loaded/session_gen_<N>.so` without touching or invalidating the warm Debug BSP daemon!
+    /// directly into `loaded/session_gen_<N>.so` without touching or invalidating the warm Debug compiler daemon!
     pub fn buildOptimizedCell(
         self: *CompilerDaemon,
         cell_source: []const u8,
@@ -1543,7 +1484,7 @@ fn killPid(pid: std.process.Child.Id, pidfd: ?std.posix.fd_t) void {
             const rc = linux.syscall4(
                 .pidfd_send_signal,
                 @as(u32, @bitCast(fd)),
-                @intFromEnum(std.posix.SIG.KILL),
+                @backingInt(std.posix.SIG.KILL),
                 0,
                 0,
             );
@@ -1562,8 +1503,7 @@ pub fn atomicWriteFile(dir: Io.Dir, io: Io, sub_path: []const u8, contents: []co
     try atomic.replace(io);
 }
 
-/// Write two files atomically with both temp writes finished BEFORE executing the two
-/// `rename()` calls back-to-back (<5 us apart), guaranteeing a single coalesced `fanotify` rebuild.
+/// Stage both writes before replacing either source file.
 pub fn atomicWriteTwoFiles(
     dir: Io.Dir,
     io: Io,
@@ -1584,79 +1524,38 @@ pub fn atomicWriteTwoFiles(
     try atomic_b.replace(io);
 }
 
-fn readDefaultStep(io: Io, session_dir: Io.Dir, config_path: []const u8) !std.Build.Configuration.Step.Index {
-    var file = try session_dir.openFile(io, config_path, .{});
-    defer file.close(io);
-    var buf: [256]u8 = undefined;
-    var r = file.reader(io, &buf);
-    const hdr = try r.interface.takeStruct(std.Build.Configuration.Header, .little);
-    return hdr.default_step;
-}
-
-fn waitForBuildComplete(
-    gpa: std.mem.Allocator,
-    client: *const Client,
-) !RawBuildOutcome {
-    var any_failed = false;
-    var artifact_sub_path: ?[]u8 = null;
-    errdefer if (artifact_sub_path) |p| gpa.free(p);
-
-    var err_buf: Io.Writer.Allocating = .init(gpa);
-    defer err_buf.deinit();
-
+/// A compiler update ends with an error bundle, empty on success.
+fn waitForBuildComplete(gpa: std.mem.Allocator, client: *const Client) !RawBuildOutcome {
+    var artifact: ?[]u8 = null;
+    errdefer if (artifact) |path| gpa.free(path);
     while (true) {
         const hdr = try client.receiveMessage();
-        const body = try client.in.readAllocAll(gpa, hdr.bytes_len);
-        defer gpa.free(body);
-
-        switch (hdr.tag) {
-            .bsp_build_started, .bsp_step_started => {},
-            .bsp_step_completed => {
-                var r: Io.Reader = .fixed(body);
-                const info = try r.takeStruct(Server.Message.BuildStepCompleted, .little);
-                if (info.status == .failure) {
-                    any_failed = true;
-                }
-                if (info.error_bundle.extra_len > 0 or info.error_bundle.string_bytes_len > 0) {
-                    var eb = try std.zig.ErrorBundle.readAlloc(
-                        &r,
-                        gpa,
-                        info.error_bundle.extra_len,
-                        info.error_bundle.string_bytes_len,
-                    );
-                    defer eb.deinit(gpa);
-                    try eb.renderToWriter(.{ .include_source_line = true }, &err_buf.writer);
-                }
-                if (info.generated_files_len > 0) {
-                    const gfs = try gpa.alloc(Server.Message.GeneratedFile, info.generated_files_len);
-                    defer gpa.free(gfs);
-                    for (gfs) |*gf| {
-                        gf.* = try r.takeStruct(Server.Message.GeneratedFile, .little);
-                    }
-                    for (gfs) |gf| {
-                        const prefix_byte = try r.takeByte();
-                        const sub_path = try r.readAllocAll(gpa, gf.path_len);
-                        defer gpa.free(sub_path);
-                        const prefix: Server.Message.PathPrefix = @enumFromInt(prefix_byte);
-                        // Bypass zig-out/ (stale on tmpfs); read the local_cache .so directly!
-                        if (prefix == .local_cache and std.mem.endsWith(u8, sub_path, ".so")) {
-                            const new_path = try std.fmt.allocPrint(gpa, ".zig-cache/{s}", .{sub_path});
-                            if (artifact_sub_path) |old| gpa.free(old);
-                            artifact_sub_path = new_path;
-                        }
-                    }
-                }
-            },
-            .bsp_build_completed => {
-                return .{
-                    .succeeded = !any_failed,
-                    .failed = any_failed,
-                    .artifact_sub_path = artifact_sub_path,
-                    .error_text = try err_buf.toOwnedSlice(),
-                };
-            },
-            else => {},
+        if (hdr.tag == .emit_digest) {
+            const Header = Server.Message.EmitDigest;
+            const len = std.Build.Cache.bin_digest_len;
+            if (hdr.bytes_len != @sizeOf(Header) + len or artifact != null) return error.InvalidEmitDigest;
+            _ = try client.in.takeStruct(Header, .little);
+            const digest = try client.in.takeArray(len);
+            artifact = try std.fmt.allocPrint(gpa, ".zig-cache/o/{x}/libsession.so", .{digest});
+            continue;
         }
+        if (hdr.tag != .error_bundle) {
+            try client.in.discardAll(hdr.bytes_len);
+            continue;
+        }
+        const info = try client.in.takeStruct(Server.Message.ErrorBundle, .little);
+        var errors = try std.zig.ErrorBundle.readAlloc(client.in, gpa, info.extra_len, info.string_bytes_len);
+        defer errors.deinit(gpa);
+        const failed = errors.errorMessageCount() != 0;
+        if (!failed and artifact == null) return error.MissingArtifact;
+        var buf: Io.Writer.Allocating = .init(gpa);
+        defer buf.deinit();
+        if (failed) try errors.renderToWriter(.{ .include_source_line = true }, &buf.writer);
+        return .{
+            .succeeded = !failed,
+            .artifact_sub_path = artifact,
+            .error_text = try buf.toOwnedSlice(),
+        };
     }
 }
 

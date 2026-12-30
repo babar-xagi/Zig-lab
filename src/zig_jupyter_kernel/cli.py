@@ -21,7 +21,7 @@ from .toolchain import (
 
 
 KERNEL_NAME = "ziglab"
-DISPLAY_NAME = "ZigLab (Zig 0.16)"
+DISPLAY_NAME = "ZigLab (Zig 0.17)"
 
 
 def _package_version() -> str:

@@ -4,8 +4,8 @@
 //!   1. Classifies and prepares each cell in-process (`session.zig`) via `std.zig.Ast`:
 //!      magics (`%reset`, `%vars`), declarations (`prelude.zig`), live variables (`SlotStore`),
 //!      stale-variable invalidation, and trailing expression echoing (`rt.show(...)`).
-//!   2. Rebuilds `libsession.so` via the long-lived BSP compiler daemon (`compiler.zig`)
-//!      running `zig build -fincremental --listen=- --debounce 2` in a tmpfs session folder.
+//!   2. Rebuilds `libsession.so` via the long-lived compiler daemon (`compiler.zig`)
+//!      running `zig build-lib -fincremental --listen=-` in a tmpfs session folder.
 //!   3. Sparse-copies `(local_cache)` `.so` to a unique generation path (`session_gen_<N>.so`).
 //!   4. Loads (`dlopen`, never `dlclose`) and executes inside the isolated persistent worker
 //!      process (`worker.zig`), streaming `stdout`, `stderr`, `display_data`, and `execute_result`
@@ -194,6 +194,7 @@ pub const Executor = struct {
     worker_sup: ?*worker.WorkerSupervisor,
     executing: std.atomic.Value(bool),
     compiling: std.atomic.Value(bool),
+    cancel_requested: std.atomic.Value(bool) = .init(false),
     last_timings: ExecutionTimings,
 
     // Phase 2 stateless fallback state
@@ -352,7 +353,10 @@ pub const Executor = struct {
         if (!self.executing.load(.acquire)) return false;
 
         var hit = false;
-        if (self.compiling.load(.acquire)) {
+        // Pair with the stage transition below. If control observes compilation,
+        // the executor must see cancellation before dispatching the library.
+        self.cancel_requested.store(true, .seq_cst);
+        if (self.compiling.load(.seq_cst)) {
             if (self.compiler_daemon) |cd| {
                 cd.interrupt();
                 hit = true;
@@ -419,6 +423,7 @@ pub const Executor = struct {
 
         cd.clearInterrupt();
         ws.clearInterrupt();
+        self.cancel_requested.store(false, .release);
         self.executing.store(true, .release);
         defer self.executing.store(false, .release);
 
@@ -502,10 +507,10 @@ pub const Executor = struct {
             .compile => |*c| {
                 const effective_opt = c.release_mode orelse cd.config.optimize;
 
-                // Stage 1: Build shared library (incremental Debug BSP daemon OR isolated release build-lib)
+                // Stage 1: Build shared library (incremental Debug compiler daemon OR isolated release build-lib)
                 self.compiling.store(true, .release);
                 var build_res = blk: {
-                    defer self.compiling.store(false, .release);
+                    defer self.compiling.store(false, .seq_cst);
                     if (effective_opt == .debug) {
                         break :blk try cd.buildCellWithPrelude(c.cell_source, c.prelude_source, c.header_lines, c.prelude_spans);
                     } else {
@@ -513,6 +518,9 @@ pub const Executor = struct {
                     }
                 };
                 defer build_res.deinit(self.gpa);
+                if (self.cancel_requested.load(.seq_cst)) {
+                    return .{ .err = try makeInterruptedError(self.gpa) };
+                }
 
                 switch (build_res) {
                     .compile_error => |*diag| {
