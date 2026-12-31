@@ -11,6 +11,7 @@ Write Zig in a Jupyter notebook. Define a function in one cell, change its input
 | --- | --- |
 | 📘 Install Zig and run your first notebook | [User guide](doc/user.md) |
 | 🇵🇰 Roman Urdu mein seekhna hai | [Pehla notebook](doc/roman-urdu.md) |
+| 📓 Run the examples in JupyterLab | [12 tested notebooks](notebooks/README.md) · [First notebook](notebooks/01-hello.ipynb) |
 | 🍳 Learn by building something | [Cookbook](doc/cookbook.md) · [Budget tracker](doc/cookbook.md#budget) |
 | 🔎 Look up commands or diagnose errors | [CLI and runtime reference](doc/cli-and-reference.md) |
 | 🛠️ Explore the implementation | [Architecture](doc/architecture.md) · [Roadmap](roadmap.md) |
@@ -157,6 +158,7 @@ Zig-lab/
 │   ├── build.zig             # Build & leak-checked test runner
 │   ├── src/                  # Pure-Zig ZMTP, protocol, compiler daemon, worker, AST session, intellisense
 │   └── tests/                # Phase 1-5 & 7 test suites, bench_ci.py, jupyter_kernel_test conformance
+├── notebooks/                # Executable cookbook chapters with saved outputs
 ├── doc/                      # 📚 Complete user documentation & cookbook
 │   ├── user.md               # Installation, setup, JupyterLab workflow & testing handbook
 │   ├── roman-urdu.md         # First notebook in Roman Urdu

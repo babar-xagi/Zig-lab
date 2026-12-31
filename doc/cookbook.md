@@ -2,6 +2,8 @@
 
 Use **Zig** on Linux or WSL2. If the launcher does not show it yet, follow the [installation guide](user.md#install). For a walkthrough in Roman Urdu, see [Pehla notebook](roman-urdu.md).
 
+📓 [Open all 12 runnable notebooks](../notebooks/README.md) · Examples include saved outputs and verification notes.
+
 ### 🍽️ Pick a starting point
 
 | Goal | Route | What you will see |
@@ -42,6 +44,8 @@ Use **Zig** on Linux or WSL2. If the launcher does not show it yet, follow the [
 <a id="c1"></a>
 
 ## ⚡ Chapter 1: Hello Zig, Streams & Expression Echoing
+
+📓 [Open the chapter notebook](../notebooks/01-hello.ipynb)
 
 In wrapped cells (cells without `pub fn main`), `std` and `rt` (`kernel_rt`) are **pre-imported automatically** — no boilerplate required.
 
@@ -104,6 +108,8 @@ rt.print(" done!\n", .{});
 <a id="c2"></a>
 
 ## 🧠 Chapter 2: Persistent Session State (Declarations & Live Variables)
+
+📓 [Open the chapter notebook](../notebooks/02-state.ipynb)
 
 `zigkernel` parses every cell in-process using `std.zig.Ast`:
 - **Types, functions, and comptime constants** (`struct`, `enum`, `union`, `fn`, comptime `const`) are persisted in `prelude.zig` and aliased automatically into all subsequent cells.
@@ -210,6 +216,8 @@ To wipe all declarations and worker variable slots in place (without restarting 
 
 ## 🛡️ Chapter 3: Safe Type Redefinition & Stale-Variable Recovery
 
+📓 [Open the chapter notebook](../notebooks/03-type-changes.ipynb)
+
 Because Zig has raw memory layouts, loading an old struct's bytes as a newly redefined struct would be undefined behavior. `zigkernel` prevents this at **both** the AST dependency graph level and the worker's structural `rt.typeHash(T)` level.
 
 ### 3.1 Redefining a Struct & Recovering Cleanly
@@ -267,11 +275,13 @@ seg.start
 
 ### 3.3 Transactional Rollback on Compile Errors
 
+The next snippet deliberately uses the invalid value to trigger a compile error.
+
 If a cell defines a broken declaration, `zigkernel` rolls back the staged transaction completely — `prelude.zig` and existing live variables stay untouched:
 
 ```zig
-// Cell 1: Broken declaration -> CompileError on cell.zig:1:16, rolled back cleanly
 const broken: i32 = "not an integer";
+rt.print("{d}", .{broken});
 ```
 
 Your previous structs, functions, and live variables continue working on the very next cell with zero damage.
@@ -281,6 +291,8 @@ Your previous structs, functions, and live variables continue working on the ver
 <a id="c4"></a>
 
 ## 🎨 Chapter 4: Rich MIME Display (HTML, Markdown, SVG, JSON, LaTeX & Pure-Zig PNG)
+
+📓 [Open the chapter notebook](../notebooks/04-rich-output.ipynb)
 
 Every `rt.display*` helper flushes buffered `stdout` first so rich blocks always appear in exact execution order.
 
@@ -439,6 +451,8 @@ rt.displayText("Shorthand for text/plain display");
 
 ## 🚀 Chapter 5: Profiling, `%%release` Speedups & `%flags`
 
+📓 [Open the chapter notebook](../notebooks/05-performance.ipynb)
+
 Normal cells compile in **Debug** mode via the warm incremental compiler daemon for **~45 ms** edit-to-result latency. When a single cell has heavy compute, use `%%release` without disturbing your warm Debug daemon!
 
 ### 5.1 Stage-by-Stage Timing (`%%time` & `%time`)
@@ -543,6 +557,8 @@ Supported `%flags` options:
 
 ## ✨ Chapter 6: Formatting, Tab Completion & Hover Docs
 
+📓 [Open the chapter notebook](../notebooks/06-editor-tools.ipynb)
+
 ### 6.1 Formatting Code with `%%fmt` and `%fmt`
 
 Powered by `zig fmt --stdin`, supporting both top-level declarations and bare statements:
@@ -590,6 +606,8 @@ Place your cursor on any user struct, struct field (`p.x`), function, `rt.*` hel
 
 ## 💬 Chapter 7: Interactive User Input (`stdin`)
 
+📓 [Open the chapter notebook](../notebooks/07-input.ipynb)
+
 `zigkernel` implements Jupyter's `input_request` / `input_reply` protocol over the `stdin` ROUTER channel — safe against interrupts and respectful of `allow_stdin=false`.
 
 ### 7.1 Prompting for Text (`rt.input`)
@@ -603,10 +621,12 @@ rt.print("Welcome to ZigKernel, {s}!\n", .{name});
 
 ### 7.2 Masked Password Input (`rt.inputPassword`)
 
+Use the dummy value `demo`. Never enter real credentials in this exercise.
+
 ```zig
 // Cell 2: Masked password prompt (characters hidden in JupyterLab)
 var secret_buf: [128]u8 = undefined;
-const token = try rt.inputPassword(&secret_buf, "API token: ");
+const token = try rt.inputPassword(&secret_buf, "Type demo (practice only): ");
 rt.print("Received token of length {d} bytes.\n", .{token.len});
 ```
 
@@ -631,6 +651,8 @@ rt.print("Using mode: {s}\n", .{answer});
 <a id="c8"></a>
 
 ## 🧱 Chapter 8: Low-Level Persistent Worker Slots (`rt.slot*`)
+
+📓 [Open the chapter notebook](../notebooks/08-slots.ipynb)
 
 For most notebooks, top-level `var x = ...;` handles persistence automatically. When you want **explicit manual control** over named persistent storage inside the worker process (or to inspect structural hashes directly), use `rt.slot*`:
 
@@ -685,6 +707,8 @@ rt.print("typeHash(A) = 0x{x}\ntypeHash(B) = 0x{x}\ndifferent? {}\n", .{
 
 ## 📦 Chapter 9: Standalone Zig 0.17.1 Programs (`pub fn main`)
 
+📓 [Open the chapter notebook](../notebooks/09-standalone.ipynb)
+
 Any cell defining `pub fn main` runs **verbatim** as a standalone Zig program — great for pasting code directly from Zig 0.17.1 projects or testing `std.process.Init` ("Juicy Main").
 
 ### 9.1 Zig 0.17.1 `std.process.Init` Stdout Writer & Allocator
@@ -710,12 +734,16 @@ pub fn main(init: std.process.Init) !void {
 ### 9.2 Compile-Time Evaluation (`comptime`)
 
 ```zig
-// Cell 2: Pure comptime Fibonacci (computed at compile time, 0 ns at runtime)
 fn fib(comptime n: u32) u64 {
-    if (n < 2) return n;
-    return fib(n - 1) + fib(n - 2);
+    var a: u64 = 0;
+    var b: u64 = 1;
+    for (0..n) |_| {
+        const next = a + b;
+        a = b;
+        b = next;
+    }
+    return a;
 }
-
 const fib35 = comptime fib(35);
 rt.print("comptime fib(35) = {d}\n", .{fib35});
 fib35
@@ -729,12 +757,14 @@ fib35
 
 ## 🩺 Chapter 10: Diagnostics, Errors, Panics & Interrupt Recovery
 
+📓 [Open the chapter notebook](../notebooks/10-diagnostics.ipynb)
+
 ### 10.1 Clean Line-Mapped Compiler Errors (`CompileError`)
 
 Whether a cell is standalone, wrapped, has 20 structs in `prelude.zig`, or uses `%%time` / `%%release`, `zigkernel` strips internal temporary paths and remaps diagnostics back to your exact `cell.zig:<line>:<col>:`:
 
 ```zig
-// Cell 1: Line 2 type mismatch -> reports `cell.zig:2:18: error: ...`
+// Cell 1: Type mismatch on line 3 → cell.zig:3:18
 const ok: i32 = 10;
 const bad: i32 = "oops";
 _ = ok + bad;
@@ -785,6 +815,8 @@ while (true) : (spin +%= 1) {
 <a id="c11"></a>
 
 ## 🏆 Chapter 11: End-to-End Mini-Project (Prime Counter + HTML Table + PNG)
+
+📓 [Open the chapter notebook](../notebooks/11-prime-counter.ipynb)
 
 Run these 4 cells in order to combine persistent state, `%%release fast`, rich HTML reporting, and pure-Zig PNG rendering in one cohesive notebook!
 
@@ -870,52 +902,55 @@ fn pushChunk(list: *std.ArrayList(u8), gpa: std.mem.Allocator, tag: *const [4]u8
     try pushU32Be(list, gpa, crc.final());
 }
 
-const gpa = std.heap.page_allocator;
-const w: u32 = 64;
-const h: u32 = 64;
-var png: std.ArrayList(u8) = .empty;
-defer png.deinit(gpa);
-try png.appendSlice(gpa, "\x89PNG\r\n\x1a\n");
+fn drawPrimeGrid() !void {
+    const gpa = std.heap.page_allocator;
+    const w: u32 = 64;
+    const h: u32 = 64;
+    var png: std.ArrayList(u8) = .empty;
+    defer png.deinit(gpa);
+    try png.appendSlice(gpa, "\x89PNG\r\n\x1a\n");
 
-var ihdr = [13]u8{ 0, 0, 0, 64, 0, 0, 0, 64, 8, 2, 0, 0, 0 };
-try pushChunk(&png, gpa, "IHDR", &ihdr);
+    var ihdr = [13]u8{ 0, 0, 0, 64, 0, 0, 0, 64, 8, 2, 0, 0, 0 };
+    try pushChunk(&png, gpa, "IHDR", &ihdr);
 
-const row_bytes = 1 + w * 3;
-const raw = try gpa.alloc(u8, row_bytes * h);
-defer gpa.free(raw);
-for (0..h) |y| {
-    const off = y * row_bytes;
-    raw[off] = 0;
-    for (0..w) |x| {
-        const num: u32 = @intCast(y * w + x);
-        if (isPrimeSmall(num)) {
-            raw[off + 1 + x * 3 + 0] = 247; // Zig gold
-            raw[off + 1 + x * 3 + 1] = 164;
-            raw[off + 1 + x * 3 + 2] = 29;
-        } else {
-            raw[off + 1 + x * 3 + 0] = 24; // Dark slate
-            raw[off + 1 + x * 3 + 1] = 24;
-            raw[off + 1 + x * 3 + 2] = 37;
+    const row_bytes = 1 + w * 3;
+    const raw = try gpa.alloc(u8, row_bytes * h);
+    defer gpa.free(raw);
+    for (0..h) |y| {
+        const off = y * row_bytes;
+        raw[off] = 0;
+        for (0..w) |x| {
+            const num: u32 = @intCast(y * w + x);
+            if (isPrimeSmall(num)) {
+                raw[off + 1 + x * 3 + 0] = 247; // Zig gold
+                raw[off + 1 + x * 3 + 1] = 164;
+                raw[off + 1 + x * 3 + 2] = 29;
+            } else {
+                raw[off + 1 + x * 3 + 0] = 24; // Dark slate
+                raw[off + 1 + x * 3 + 1] = 24;
+                raw[off + 1 + x * 3 + 2] = 37;
+            }
         }
     }
+
+    var zbuf: std.ArrayList(u8) = .empty;
+    defer zbuf.deinit(gpa);
+    try zbuf.appendSlice(gpa, &.{ 0x78, 0x01, 0x01 });
+    const rlen: u16 = @intCast(raw.len);
+    var lb: [2]u8 = undefined;
+    std.mem.writeInt(u16, &lb, rlen, .little);
+    try zbuf.appendSlice(gpa, &lb);
+    std.mem.writeInt(u16, &lb, ~rlen, .little);
+    try zbuf.appendSlice(gpa, &lb);
+    try zbuf.appendSlice(gpa, raw);
+    try pushU32Be(&zbuf, gpa, std.hash.Adler32.hash(raw));
+
+    try pushChunk(&png, gpa, "IDAT", zbuf.items);
+    try pushChunk(&png, gpa, "IEND", &.{});
+    rt.displayMarkdown("**Prime Map (`0..4095`, gold = prime, navy = non-prime):**");
+    rt.displayPng(png.items);
 }
-
-var zbuf: std.ArrayList(u8) = .empty;
-defer zbuf.deinit(gpa);
-try zbuf.appendSlice(gpa, &.{ 0x78, 0x01, 0x01 });
-const rlen: u16 = @intCast(raw.len);
-var lb: [2]u8 = undefined;
-std.mem.writeInt(u16, &lb, rlen, .little);
-try zbuf.appendSlice(gpa, &lb);
-std.mem.writeInt(u16, &lb, ~rlen, .little);
-try zbuf.appendSlice(gpa, &lb);
-try zbuf.appendSlice(gpa, raw);
-try pushU32Be(&zbuf, gpa, std.hash.Adler32.hash(raw));
-
-try pushChunk(&png, gpa, "IDAT", zbuf.items);
-try pushChunk(&png, gpa, "IEND", &.{});
-rt.displayMarkdown("**Prime Map (`0..4095`, gold = prime, navy = non-prime):**");
-rt.displayPng(png.items);
+try drawPrimeGrid();
 ```
 
 ---
@@ -923,6 +958,8 @@ rt.displayPng(png.items);
 <a id="budget"></a>
 
 ## 💰 Chapter 12: Track a weekly budget
+
+📓 [Open the chapter notebook](../notebooks/12-budget.ipynb)
 
 Build a notebook that answers two questions. How much did you spend, and how much is left? Use whole rupees for this example. For fractional amounts, store the smallest currency unit as an integer.
 
