@@ -87,6 +87,10 @@ User cells write directly to OS `stdout`/`stderr` pipes (via `std.debug.print` o
 
 ---
 
+<a id="benchmarks"></a>
+
+These historical results describe specific machines and compiler versions. For a local comparison, run the [verification and benchmark commands](../README.md) on an idle machine. Compare cold startup, edited cells and cached reruns separately.
+
 ## 4. 📊 Performance Benchmarks Across Phases
 
 All numbers below were directly measured on Linux x86_64 (WSL2) with Zig `0.17.1` (final `v1.0.0` column from `zigkernel/tests/bench_ci.py --strict` and `test_phase*.py`):

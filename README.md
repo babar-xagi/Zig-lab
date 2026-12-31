@@ -5,75 +5,47 @@
 [![Jupyter Protocol](https://img.shields.io/badge/Jupyter%20Protocol-v5.5%20(Pure--Zig%20ZMTP)-F37626?style=flat-square&logo=jupyter&logoColor=white)](zigkernel/src/zmq.zig)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20WSL2%20%7C%20macOS%20%7C%20Windows-2ea44f?style=flat-square)](.github/workflows/release.yml)
 
-**`zigkernel` is a native, pure-Zig Jupyter kernel with ~45 ms incremental hot-reload, automatic cross-cell session state, rich MIME rendering, sub-2 ms AST completion, `%%release` compute bursts, and zero `libzmq` or Python runtime dependencies.**
+Write Zig in a Jupyter notebook. Define a function in one cell, change its inputs in the next, and turn the results into a chart. On Linux and WSL2, the kernel keeps variables alive between cells and recompiles edits without a filesystem watcher.
 
-📚 **Documentation:** [📘 User Guide](doc/user.md) · [👨‍🍳 Cookbook (11 Chapters)](doc/cookbook.md) · [📖 CLI & API Reference](doc/cli-and-reference.md) · [🏗️ Architecture & Benchmarks](doc/architecture.md) · [🗺️ Roadmap](roadmap.md)
+| What would you like to do? | Start here |
+| --- | --- |
+| 📘 Install Zig and run your first notebook | [User guide](doc/user.md) |
+| 🇵🇰 Roman Urdu mein seekhna hai | [Pehla notebook](doc/roman-urdu.md) |
+| 🍳 Learn by building something | [Cookbook](doc/cookbook.md) · [Budget tracker](doc/cookbook.md#budget) |
+| 🔎 Look up commands or diagnose errors | [CLI and runtime reference](doc/cli-and-reference.md) |
+| 🛠️ Explore the implementation | [Architecture](doc/architecture.md) · [Roadmap](roadmap.md) |
 
----
+> [!IMPORTANT]
+> Use **Linux or WSL2** for the stateful recipes. Native Windows and macOS default to stateless execution. Only run notebooks you trust. Cells execute native code with your account's permissions.
 
-## ✨ Key Features
+## 🚀 From a fresh checkout to JupyterLab
 
-- ⚡ **Sub-50 ms Hot-Reload Loop:** Long-lived incremental compiler daemon (`zig build-lib -fincremental --listen=-`) on tmpfs (`/dev/shm`) + Linux sparse-aware `.so` copying + **~2.1 ms** zero-copy cached re-runs.
-- 🧱 **Truly Pure-Zig Transport (Zero `libzmq`):** Built-in ZMTP 3.1/3.0 (`ROUTER`, `PUB`, `REP`) + constant-time HMAC-SHA256 Jupyter Messaging Protocol `v5.5` compiled into a single native executable.
-- 🧠 **Automatic Cross-Cell Session State:** `struct`, `enum`, `union`, `fn`, and comptime `const` persist across cells in `prelude.zig`; top-level `var` and runtime `const` persist in an isolated worker `SlotStore`, with trailing expression echoing (`Out[N]`).
-- 🛡️ **Memory-Safe Type Redefinition & Crash Isolation:** Redefining a struct transitively invalidates dependent variables (`StaleVariableError`, even for same-size structs) before compilation; runtime panics and `KeyboardInterrupt` kill only the isolated worker — `zigkernel` and your declarations survive.
-- 🎨 **Rich Jupyter MIME Output:** `rt.displayHtml` / `displayHtmlFmt`, `rt.displayMarkdown`, `rt.displaySvg`, native collapsible `rt.displayJson`, `rt.displayLatex`, and `rt.displayPng` (automatic base64 encoding for pure-Zig PNGs).
-- 🔍 **Sub-2 ms In-Process IDE Support:** `std.zig.Ast`-powered `Tab` completion (`v.`, `Vec2.`, `rt.`, `std.*`, `@builtins`, `%`/`%%` magics) and `Shift+Tab` hover documentation with UTF-8 cursor support.
-- 🚀 **Power Magics & Interactive `stdin`:** `%vars`, `%reset`, `%time`, `%%time`, `%%release [fast|safe|small]` (**up to 11× faster** without disturbing the warm Debug daemon), `%flags`, `%fmt`/`%%fmt`, plus `rt.input` / `rt.inputPassword`.
-- 🔒 **Pinned Toolchain Guard:** Embeds [`zigkernel/.zig-version`](zigkernel/.zig-version) (`0.17.1`), verifies `0.17.x` compatibility via `--check-zig` / `--doctor`, and refuses incompatible Zig versions cleanly at startup.
-
----
-
-## 🚀 Quick Start
-
-> **Requirement:** Needs **Zig `0.17.x`** (pinned in [`zigkernel/.zig-version`](zigkernel/.zig-version): `0.17.1`).
-
-### Option 1: Prebuilt Release Binary
-
-Download a `v1.0.0` archive from GitHub Releases (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`), extract, and register:
-
-```bash
-tar -xzf zigkernel-v1.0.0-linux-x86_64.tar.gz
-cd zigkernel-v1.0.0-linux-x86_64
-./zigkernel --check-zig
-./zigkernel --install
-```
-
-### Option 2: Build from Source
+Install [Git](https://git-scm.com/downloads) and [uv](https://docs.astral.sh/uv/getting-started/installation/). Run these commands in a Linux or WSL2 terminal. If you already have the project, start inside its root and skip the first two lines.
 
 ```bash
 git clone https://github.com/babar-xagi/Zig-lab.git
-cd Zig-lab/zigkernel
-
-zig build --summary all                 # or: zig build -Doptimize=safe
-./zig-out/bin/zigkernel --check-zig     # verify Zig 0.17.x toolchain
-./zig-out/bin/zigkernel --install       # register "Zig" kernel in Jupyter
-```
-
-### Linux development with uv
-
-From the repository root, use the pinned Python 3.15.2 and Zig 0.17.1 together. The Linux kernel drives the incremental compiler directly, so stateful cells also work when the host disables filesystem notifications.
-
-```bash
+cd Zig-lab
 uv sync --frozen
 . .venv/bin/activate
 export PATH="$(python -c 'import ziglang; print(ziglang.__path__[0])'):$PATH"
-(cd zigkernel && zig build && zig build test && zig-out/bin/zigkernel --install)
-python -m unittest discover -s tests
-python zigkernel/tests/test_jupyter_conformance.py
+(cd zigkernel && zig build && zig-out/bin/zigkernel --check-zig && zig-out/bin/zigkernel --install)
+python -m jupyterlab
 ```
 
-Keep this shell active when launching JupyterLab. On slower machines, set `ZIGKERNEL_TEST_TIMEOUT=240` for the Phase 5 suite and CI benchmark to allow cold release builds to finish. This changes the shell socket timeout only. The latency budgets are unchanged.
+Select **Zig** in the launcher. Paste each block into a separate code cell and press **Shift + Enter**.
 
-### Launch JupyterLab
-
-```bash
-uv run --with jupyterlab jupyter lab
+```zig
+var score: i32 = 40;
 ```
 
-Select the **"Zig"** kernel in the launcher and start running cells!
+```zig
+score += 2;
+score
+```
 
----
+You should see **42**. Run just the second cell again to get **44**. The compiler can reuse the same code, but the worker still runs it each time.
+
+The project pins Python 3.15.2 for JupyterLab and Zig 0.17.1 for compiling cells. The native kernel also works with an existing Jupyter installation. See the [setup options](doc/user.md#install) for that route and for reopening your notebook.
 
 ## 👨‍🍳 Interactive Notebook Preview
 
@@ -90,13 +62,12 @@ v.norm()
 ```
 
 ```zig
-// Cell 2: Mutate state across cells & display formatted HTML (~45 ms edit!)
+// Cell 2: Mutate state across cells & display formatted HTML
 v.x += 2.0;
 rt.displayHtmlFmt("<h3>⚡ norm({d:.0}, {d:.0}) = <code>{d:.2}</code></h3>", .{ v.x, v.y, v.norm() });
 ```
 
 ```zig
-// Cell 3: Heavy compute in ReleaseFast (~11x faster!) while keeping Debug edits warm
 %%time
 %%release fast
 var acc: u64 = 0;
@@ -106,13 +77,13 @@ std.mem.doNotOptimizeAway(&acc);
 acc
 ```
 
-➡️ **Explore 11 chapters of ready-to-run recipes (including pure-Zig PNG rendering, SVG charts, JSON trees, LaTeX, struct redefinition recovery, and `stdin`) in the [👨‍🍳 ZigKernel Cookbook](doc/cookbook.md).**
+➡️ **Explore 12 chapters of ready-to-run recipes (including pure-Zig PNG rendering, SVG charts, JSON trees, LaTeX, struct redefinition recovery, and `stdin`) in the [👨‍🍳 ZigKernel Cookbook](doc/cookbook.md).**
 
 ---
 
 ## 📊 Performance Benchmarks (`v1.0.0`)
 
-Measured end-to-end over the live Jupyter ZMTP wire via [`zigkernel/tests/bench_ci.py --strict`](zigkernel/tests/bench_ci.py) on Linux x86_64 (WSL2) with Zig `0.17.1`:
+These historical measurements vary by machine and workload. Measured end-to-end over the live Jupyter ZMTP wire via [`zigkernel/tests/bench_ci.py --strict`](zigkernel/tests/bench_ci.py) on Linux x86_64 (WSL2) with Zig `0.17.1`:
 
 | Operation | Measured (`v1.0.0`) | Strict CI Budget |
 | :--- | ---: | ---: |
@@ -188,7 +159,8 @@ Zig-lab/
 │   └── tests/                # Phase 1-5 & 7 test suites, bench_ci.py, jupyter_kernel_test conformance
 ├── doc/                      # 📚 Complete user documentation & cookbook
 │   ├── user.md               # Installation, setup, JupyterLab workflow & testing handbook
-│   ├── cookbook.md           # 11-chapter interactive Zig notebook cookbook
+│   ├── roman-urdu.md         # First notebook in Roman Urdu
+│   ├── cookbook.md           # 12-chapter interactive Zig notebook cookbook
 │   ├── cli-and-reference.md  # CLI flags, env vars, magics, rt.* API & troubleshooting reference
 │   └── architecture.md       # System design, optimizations & Phase 0 -> v1.0.0 benchmarks
 ├── .github/workflows/        # CI (ci.yml) & 5-platform ReleaseSafe distribution (release.yml)

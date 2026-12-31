@@ -1,123 +1,80 @@
-# 📘 Zig-Lab User Guide (`zigkernel v1.0.0`)
+# 📘 Zig-Lab user guide
 
-> ⚡ **A native, pure-Zig, stateful hot-reload Jupyter kernel for Zig `0.17.x` — zero `libzmq` or Python runtime dependencies.**
+[Home](../README.md) · [Roman Urdu](roman-urdu.md) · [Cookbook](cookbook.md) · [Command reference](cli-and-reference.md)
 
-📚 **Documentation Suite**
-- [🏠 Project README](../README.md) — Overview, highlights & quickstart
-- [📘 User Guide](user.md) *(you are here)* — Installation, setup, JupyterLab workflow & testing
-- [👨‍🍳 ZigKernel Cookbook](cookbook.md) — 11 chapters of copy-paste notebook recipes (state, rich MIME, PNG, `%%release`, stdin, mini-project)
-- [📖 CLI & API Reference](cli-and-reference.md) — Complete CLI flags, env vars, magics, `rt.*` API, errors & troubleshooting
-- [🏗️ Architecture & Benchmarks](architecture.md) — Internals, optimizations & Phase 0 → `v1.0.0` performance table
-- [🗺️ Roadmap](../roadmap.md) — Full Phase 0–7 engineering history
+Start here to install the native **Zig** kernel, check that cells share state, and learn how to recover when something goes wrong.
 
----
+[Install](#install) · [First notebook](#first) · [Resume work](#resume) · [Troubleshooting](#help)
 
-## 🎯 Project Status Overview
+## 🧭 Choose your setup
 
-| Milestone | Status | Highlights |
-| :--- | :---: | :--- |
-| **Phase 0** — Measure & Prototype | ✅ Complete | Zig `0.17.1` benchmarks & sparse-copy `.so` hot-reload prototype (`26.5–37.4 ms` post-edit). |
-| **Phase 1 & 6** — Pure-Zig ZMTP Protocol | ✅ Complete | Native ZMTP 3.1/3.0 transport (`zmq.zig`, zero `libzmq` C dep), Jupyter Protocol `5.5`, HMAC-SHA256, `--install`. |
-| **Phase 2** — Execution & Line Mapping | ✅ Complete | AST wrapping & `is_complete_request`, live concurrent `stdout`/`stderr`, exact error line maps, `--no-hotreload`. |
-| **Phase 3** — Hot-Reload Core | ✅ Complete | Long-lived incremental daemon (`--listen=-`), sparse `.so` copy, isolated `--worker`, auto-respawn on crash/SIGKILL. |
-| **Phase 4** — AST Session State | ✅ Complete | Persistent `prelude.zig` declarations & worker `var`/runtime-`const` slots, transitive `StaleVariableError`, `Out[N]` echo, `%vars`/`%reset`. |
-| **Phase 5** — Jupyter Polish | ✅ Complete | Rich MIME (HTML/MD/SVG/JSON/LaTeX/PNG), ~1.2 ms AST Tab completion & hover docs, `%%release`, `%%time`, `%flags`, `%fmt`/`%%fmt`, live `stdin`. |
-| **Phase 7** — Ship & Maintain (`v1.0.0`) | ✅ Complete | Pinned `.zig-version` (`0.17.1`) guard, `--check-zig`/`--doctor`, upstream `jupyter_kernel_test`, golden/ship & CI benchmarks, 5-OS release automation. |
+| Your machine | Recommended path |
+| --- | --- |
+| Linux or Windows with WSL2 | Follow the steps below. Run JupyterLab and Zig inside the same Linux environment. |
+| Cloud Linux | Use the same steps in your checkout. The compiler sends updates directly and needs no `fanotify` permission. |
+| Native Windows or macOS | The default kernel compiles standalone cells. For the full cookbook, connect to a Linux Jupyter server. |
+| Existing JupyterLab and Zig 0.17.x | Skip the Python setup and build the kernel with your existing `zig` executable. |
 
----
+> [!CAUTION]
+> Notebook cells can read and write files as your user. Review unfamiliar code before choosing **Run All**. Worker isolation helps recover from crashes. It does not restrict file access.
 
-## 1. ✅ Prerequisites
+<a id="install"></a>
 
-> [!IMPORTANT]
-> **Toolchain requirement:** `zigkernel v1.0.0` **needs Zig `0.17.x`** (pinned in [`zigkernel/.zig-version`](../zigkernel/.zig-version): `0.17.1`).  
-> Unsupported Zig versions (e.g. `0.16.x` or `0.18.x`) are refused cleanly at startup with an actionable error message. Pass `--allow-unknown-zig` or set `ZIGKERNEL_ALLOW_UNKNOWN_ZIG=1` only if you intentionally want to test an unverified Zig release.
+## 1. 📦 Prepare the tools
 
-| Tool | Required For | Recommended Version |
-| :--- | :--- | :--- |
-| **Zig** | Building & running `zigkernel` (compiling notebook cells) | **`0.17.1`** (`0.17.x`) |
-| **JupyterLab** (or `uv`) | Interactive notebook UI & upstream conformance tests | JupyterLab 4 + `uv 0.13+` |
-| **Python 3** | Running the zero-dep verification & benchmark suites | Python `3.10+` (tested on `3.15.2`) |
-
-Ensure your local bin folder is on `PATH`:
+Run **bash** blocks in a terminal. Later, run **zig** blocks inside JupyterLab. Start with [uv](https://docs.astral.sh/uv/getting-started/installation/) and Git installed.
 
 ```bash
-export PATH="$HOME/.local/bin:$PATH"
-zig version       # 0.17.1 (needs Zig 0.17.x)
-uv --version      # 0.13.10
-python3 --version # 3.15.2
+git clone https://github.com/babar-xagi/Zig-lab.git
+cd Zig-lab
 ```
 
-### 🖥️ Platform Support
-
-- **Linux (`x86_64` / `aarch64`) & Windows WSL2:** Full fast path — hot-reload incremental compiler daemon + isolated worker + `/dev/shm` sparse `.so` copy (**~45 ms** live edits, **~2.1 ms** cached re-runs).
-- **macOS (`aarch64` / `x86_64`) & Windows (`x86_64`):** Native prebuilt binaries & source builds supported; defaults to stateless `zig build-exe` mode while Zig's incremental watch linker matures on non-Linux hosts.
-
----
-
-## 2. 🚀 Installation
-
-### Option A: Prebuilt Release Binary (Fastest)
-
-Download the archive for your OS/arch from **GitHub Releases (`v1.0.0`)** (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`), verify `SHA256SUMS.txt`, and register the kernel:
+Already cloned? Open a terminal in the folder containing `pyproject.toml` and `zigkernel/`. Run the following from that folder.
 
 ```bash
-tar -xzf zigkernel-v1.0.0-linux-x86_64.tar.gz
-cd zigkernel-v1.0.0-linux-x86_64
-
-# 1. Verify Zig 0.17.x toolchain compatibility
-./zigkernel --check-zig
-
-# 2. Register the "Zig" kernelspec for JupyterLab
-./zigkernel --install
+uv sync --frozen
+. .venv/bin/activate
+export PATH="$(python -c 'import ziglang; print(ziglang.__path__[0])'):$PATH"
+python --version
+zig version
 ```
 
-### Option B: Build from Source
+Expect **Python 3.15.2** and **Zig 0.17.1**. The first command installs the locked packages. The next two commands select the Python environment and its bundled compiler for this shell.
 
-From the repository root:
+## 2. 🔧 Build and register the kernel
 
 ```bash
-cd zigkernel
-zig build --summary all                 # Debug build (~1 s)
-# Optional ReleaseSafe optimized binary:
-# zig build -Doptimize=safe --summary all
-
-./zig-out/bin/zigkernel --version       # zigkernel 1.0.0 (Jupyter protocol 5.5, Zig 0.17.1)
-./zig-out/bin/zigkernel --check-zig     # Verifies Zig 0.17.x & hot-reload support
-./zig-out/bin/zigkernel --install       # Writes user Jupyter kernelspec
-cd ..
+(
+  set -e
+  cd zigkernel
+  zig build --summary all
+  zig-out/bin/zigkernel --check-zig
+  zig-out/bin/zigkernel --install
+)
+jupyter kernelspec list
 ```
 
-### Option C: Clean Rebuild from Scratch
+The parentheses keep the terminal in the project root. Look for a successful toolchain check and a **zig** entry in the kernel list. The first build can take several minutes. The registration stores the executable's absolute path, so repeat this step after moving the checkout.
 
-If you ever want to wipe all local Zig build caches, leftover tmpfs workspaces, and reinstall the kernelspec cleanly:
+<details>
+<summary>Already have a native release binary?</summary>
+
+Use a matching archive from [GitHub Releases](https://github.com/babar-xagi/Zig-lab/releases) if available. Verify it against the release checksums and extract it to a permanent directory. With Zig on your path, run `./zigkernel --check-zig` and `./zigkernel --install` from that directory. Build from current source for the latest cloud fixes.
+
+</details>
+
+<a id="first"></a>
+
+## 3. 📓 Create a notebook
 
 ```bash
-rm -rf zigkernel/.zig-cache zigkernel/zig-out
-rm -rf /dev/shm/zigkernel-* /tmp/zigkernel-*
-rm -rf ~/.local/share/jupyter/kernels/zig
-
-cd zigkernel && zig build --summary all && ./zig-out/bin/zigkernel --check-zig && ./zig-out/bin/zigkernel --install && cd ..
+python -m jupyterlab
 ```
 
-> [!TIP]
-> To test writing a kernelspec into a custom directory without modifying your user Jupyter config:
-> ```bash
-> ./zigkernel/zig-out/bin/zigkernel --install --dir /tmp/test-kernels
-> ```
-
----
-
-## 3. 🧪 Launching JupyterLab & Your First 5-Minute Notebook
-
-Start JupyterLab with `uv` (or your existing Jupyter installation):
-
-```bash
-uv run --with jupyterlab jupyter lab
-```
-
-In the JupyterLab Launcher, select the **"Zig"** kernel *(not the legacy `"ZigLab (Zig 0.17)"` kernel)*.
-
-Try these 5 quick cells to experience the core workflow immediately:
+1. Keep the terminal running. Open JupyterLab and choose **File → New → Notebook**.
+2. Select **Zig**. The similarly named **ZigLab (Zig 0.17)** belongs to the older Python prototype.
+3. Rename the notebook to `vectors.ipynb`. Paste one block per **Code** cell and press **Shift + Enter** to run it.
+4. Wait for the first compilation to finish. A number beside the cell shows execution order. Editing a cell changes the text immediately, but affects the session only after you run it.
 
 **Cell 1 — Define a reusable struct & function (persisted automatically):**
 ```zig
@@ -155,7 +112,7 @@ while (i <= 25_000_000) : (i += 1) acc +%= (i *% 2654435761) ^ (i >> 3);
 std.mem.doNotOptimizeAway(&acc);
 acc
 ```
-*Output:* `[timing] mode=release-fast cache=miss | ... | run: ~8.6 ms ...` (~11× faster than Debug, while keeping your next Debug edit at ~35–45 ms!)
+Look for `mode=release-fast` in the timing report. The first optimized build can take considerably longer than a Debug edit. Compare `run` separately from compilation time.
 
 **Cell 5 — Prompt interactively from the notebook:**
 ```zig
@@ -164,9 +121,31 @@ const who = try rt.input(&buf, "Your name: ");
 rt.print("Happy hacking in Zig, {s}!\n", .{who});
 ```
 
-➡️ **Want dozens more ready-to-run examples (PNG generation, SVG charts, JSON trees, LaTeX, struct redefinition recovery, worker slots, standalone `pub fn main`, and an end-to-end Prime Sieve mini-project)?** Open the **[👨‍🍳 ZigKernel Cookbook](cookbook.md)**!
+➡️ **Want dozens more ready-to-run examples (PNG generation, SVG charts, JSON trees, LaTeX, struct redefinition recovery, worker slots, standalone `pub fn main`, and an end-to-end Prime Counting mini-project)?** Open the **[👨‍🍳 ZigKernel Cookbook](cookbook.md)**!
 
 ---
+
+<a id="resume"></a>
+
+### 💾 Save, close and come back
+
+Press **Ctrl + S** to save the code and visible output. A saved notebook does not contain the worker's memory. To make it reproducible, put definitions and initial values above calculations, then choose **Restart Kernel and Run All Cells**. Answer the prompt in Cell 5 when it appears.
+
+To reopen the project in a fresh Linux shell, start at the repository root.
+
+```bash
+. .venv/bin/activate
+export PATH="$(python -c 'import ziglang; print(ziglang.__path__[0])'):$PATH"
+python -m jupyterlab
+```
+
+| Action | What happens next |
+| --- | --- |
+| Rerun Cell 2 | `v.x` increases by another 2. Rerun Cell 1 to restore the initial vector. |
+| Run `%vars` | Inspect the session before changing anything. |
+| Redefine a type | Recreate variables that depended on its old layout. |
+| Interrupt a running worker | Declarations survive. Reinitialize live values marked lost. |
+| Run `%reset` | Session declarations and values are cleared. Notebook text remains. |
 
 ## 4. 🧰 Day-to-Day Features at a Glance
 
@@ -239,7 +218,7 @@ python3 experiments/phase0/bench.py
 python3 experiments/phase0/watch_diag.py
 ```
 
-Recorded historical results are in [`experiments/phase0/RESULTS.md`](../experiments/phase0/RESULTS.md), and the full Phase 0 → `v1.0.0` comparison table is in [🏗️ Architecture & Benchmarks](architecture.md#4--performance-benchmarks-across-phases).
+Recorded historical results are in [`experiments/phase0/RESULTS.md`](../experiments/phase0/RESULTS.md), and the full Phase 0 → `v1.0.0` comparison table is in [🏗️ Architecture & Benchmarks](architecture.md#benchmarks).
 
 ---
 
@@ -260,9 +239,18 @@ uv run ziglab lab
 
 ---
 
-## 8. 🔧 Quick Troubleshooting
+<a id="help"></a>
 
-- **`zig: command not found` or `uv: command not found`:** Export `PATH="$HOME/.local/bin:$PATH"`.
-- **`Unsupported Zig version '...'`:** Run `./zigkernel/zig-out/bin/zigkernel --check-zig` and install Zig `0.17.1` (`0.17.x`), or pass `--zig /path/to/zig`.
-- **`StaleVariableError`:** Re-initialize the stale variable with `var name = ...;` after redefining a struct, or run `%reset`.
-- **More fixes & full error table:** See [📖 CLI & API Reference — Troubleshooting Matrix](cli-and-reference.md#7--troubleshooting-matrix).
+## 8. 🔧 Troubleshooting
+
+| Symptom | First check | Recovery |
+| --- | --- | --- |
+| `uv` is missing | Run `uv --version` in a new terminal. | Follow the [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/) for your shell. |
+| `zig` is missing or incompatible | Run `command -v zig` and `zig version`. | Activate the environment and repeat the `export PATH` step from [installation](#install). Restart JupyterLab from that shell. |
+| No **Zig** tile | Check `jupyter kernelspec list`. | Repeat the native registration in Step 2. Refresh the launcher. |
+| A variable disappears between cells | Check the selected kernel and run `%vars`. | Use **Zig** on Linux or WSL2. Remove `--no-hotreload` by registering the native kernel again. Rerun the initialization cells. |
+| `StaleVariableError` after a type edit | Identify the old instance in `%vars`. | Recreate that instance using the new type. See the [recovery recipe](cookbook.md#c3). |
+| A cell runs indefinitely | Choose **Kernel → Interrupt Kernel**. | Inspect `%vars` and reinitialize lost values. A full kernel restart also clears declarations. |
+| A release test times out on a shared host | Check that the compiler is still running. | Set `export ZIGKERNEL_TEST_TIMEOUT=240` before running Phase 5 or the benchmark. Run timing checks separately from other builds. |
+
+For more detail, use the [error reference](cli-and-reference.md#errors) or the [troubleshooting matrix](cli-and-reference.md#troubleshooting).

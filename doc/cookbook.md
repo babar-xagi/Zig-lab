@@ -1,7 +1,22 @@
 # 👨‍🍳 ZigKernel Cookbook — Interactive Zig Recipes for Jupyter
 
-> **Practical, copy-paste-ready recipes for `zigkernel v1.0.0` (Zig `0.17.x`).**  
-> Every code block below is designed to run directly inside a JupyterLab notebook using the **"Zig"** kernel.
+Use **Zig** on Linux or WSL2. If the launcher does not show it yet, follow the [installation guide](user.md#install). For a walkthrough in Roman Urdu, see [Pehla notebook](roman-urdu.md).
+
+### 🍽️ Pick a starting point
+
+| Goal | Route | What you will see |
+| --- | --- | --- |
+| Learn the basics | [Print](#c1) → [Keep state](#c2) → [Recover](#c3) | A result that changes when you rerun a cell |
+| Build a useful notebook | [Budget tracker](#budget) → [Rich output](#c4) | A running balance and an HTML report |
+| Explore performance | [Timing](#c5) → [Prime counter](#c11) | A comparison of compilation time and execution time |
+| Debug a notebook | [Formatting](#c6) → [Diagnostics](#c10) | Line numbers, recovery steps and safe ways to start over |
+
+**How to use a recipe**
+
+1. Open a fresh notebook for each chapter. Within a chapter, run the numbered cells in order with **Shift + Enter**.
+2. Copy only **zig** blocks into code cells. Output samples show what to expect. Leave the final expression without a semicolon to see its value.
+3. Put commands such as `%%time` on the first line. Use `%vars` when you need to check what is still in memory.
+4. Save your work before Chapters 3 and 10. They deliberately demonstrate errors. An interrupted or crashed worker can lose live values.
 
 📚 **Docs Navigation:** [🏠 README](../README.md) · [📘 User Guide](user.md) · [👨‍🍳 Cookbook](cookbook.md) · [📖 CLI & API Reference](cli-and-reference.md) · [🏗️ Architecture & Benchmarks](architecture.md)
 
@@ -9,19 +24,22 @@
 
 ## 📑 Table of Contents
 
-1. [⚡ Chapter 1: Hello Zig, Streams & Expression Echoing](#-chapter-1-hello-zig-streams--expression-echoing)
-2. [🧠 Chapter 2: Persistent Session State (Declarations & Live Variables)](#-chapter-2-persistent-session-state-declarations--live-variables)
-3. [🛡️ Chapter 3: Safe Type Redefinition & Stale-Variable Recovery](#-chapter-3-safe-type-redefinition--stale-variable-recovery)
-4. [🎨 Chapter 4: Rich MIME Display (HTML, Markdown, SVG, JSON, LaTeX & Pure-Zig PNG)](#-chapter-4-rich-mime-display-html-markdown-svg-json-latex--pure-zig-png)
-5. [🚀 Chapter 5: Profiling, `%%release` Speedups & `%flags`](#-chapter-5-profiling-release-speedups--flags)
-6. [✨ Chapter 6: Formatting, Tab Completion & Hover Docs](#-chapter-6-formatting-tab-completion--hover-docs)
-7. [💬 Chapter 7: Interactive User Input (`stdin`)](#-chapter-7-interactive-user-input-stdin)
-8. [🧱 Chapter 8: Low-Level Persistent Worker Slots (`rt.slot*`)](#-chapter-8-low-level-persistent-worker-slots-rtslot)
-9. [📦 Chapter 9: Standalone Zig 0.17.1 Programs (`pub fn main`)](#-chapter-9-standalone-zig-0171-programs-pub-fn-main)
-10. [🩺 Chapter 10: Diagnostics, Errors, Panics & Interrupt Recovery](#-chapter-10-diagnostics-errors-panics--interrupt-recovery)
-11. [🏆 Chapter 11: End-to-End Mini-Project (Prime Sieve + HTML Table + SVG + PNG)](#-chapter-11-end-to-end-mini-project-prime-sieve--html-table--svg--png)
+1. [⚡ Chapter 1: Hello Zig, Streams & Expression Echoing](#c1)
+2. [🧠 Chapter 2: Persistent Session State (Declarations & Live Variables)](#c2)
+3. [🛡️ Chapter 3: Safe Type Redefinition & Stale-Variable Recovery](#c3)
+4. [🎨 Chapter 4: Rich MIME Display (HTML, Markdown, SVG, JSON, LaTeX & Pure-Zig PNG)](#c4)
+5. [🚀 Chapter 5: Profiling, `%%release` Speedups & `%flags`](#c5)
+6. [✨ Chapter 6: Formatting, Tab Completion & Hover Docs](#c6)
+7. [💬 Chapter 7: Interactive User Input (`stdin`)](#c7)
+8. [🧱 Chapter 8: Low-Level Persistent Worker Slots (`rt.slot*`)](#c8)
+9. [📦 Chapter 9: Standalone Zig 0.17.1 Programs (`pub fn main`)](#c9)
+10. [🩺 Chapter 10: Diagnostics, Errors, Panics & Interrupt Recovery](#c10)
+11. [🏆 Chapter 11: End-to-End Mini-Project (Prime Counter + HTML Table + PNG)](#c11)
+12. [💰 Budget tracker with a live HTML report](#budget)
 
 ---
+
+<a id="c1"></a>
 
 ## ⚡ Chapter 1: Hello Zig, Streams & Expression Echoing
 
@@ -82,6 +100,8 @@ rt.print(" done!\n", .{});
 ```
 
 ---
+
+<a id="c2"></a>
 
 ## 🧠 Chapter 2: Persistent Session State (Declarations & Live Variables)
 
@@ -157,8 +177,9 @@ snapshot
 
 ### 2.4 Inspecting & Resetting Session State (`%vars` and `%reset`)
 
+**Cell 6: Inspect every persisted declaration and worker slot (~1.5 ms)**
+
 ```zig
-// Cell 6: Inspect every persisted declaration and worker slot (~1.5 ms)
 %vars
 ```
 
@@ -177,12 +198,15 @@ Variables (worker slots):
 
 To wipe all declarations and worker variable slots in place (without restarting the compiler daemon or worker):
 
+**Cell 7: Instant in-place reset (~1.7 ms)**
+
 ```zig
-// Cell 7: Instant in-place reset (~1.7 ms)
 %reset
 ```
 
 ---
+
+<a id="c3"></a>
 
 ## 🛡️ Chapter 3: Safe Type Redefinition & Stale-Variable Recovery
 
@@ -253,6 +277,8 @@ const broken: i32 = "not an integer";
 Your previous structs, functions, and live variables continue working on the very next cell with zero damage.
 
 ---
+
+<a id="c4"></a>
 
 ## 🎨 Chapter 4: Rich MIME Display (HTML, Markdown, SVG, JSON, LaTeX & Pure-Zig PNG)
 
@@ -409,14 +435,17 @@ rt.displayText("Shorthand for text/plain display");
 
 ---
 
+<a id="c5"></a>
+
 ## 🚀 Chapter 5: Profiling, `%%release` Speedups & `%flags`
 
 Normal cells compile in **Debug** mode via the warm incremental compiler daemon for **~45 ms** edit-to-result latency. When a single cell has heavy compute, use `%%release` without disturbing your warm Debug daemon!
 
 ### 5.1 Stage-by-Stage Timing (`%%time` & `%time`)
 
+**Cell 1: Time a cell (parse, compile, copy, run, total)**
+
 ```zig
-// Cell 1: Time a cell (parse, compile, copy, run, total)
 %%time
 var sum: u64 = 0;
 var i: u64 = 1;
@@ -434,13 +463,15 @@ Out[1]: 12500002500000
 
 You can also use `%time` on one line or alone to replay the previous cell's timing report:
 
+**Cell 2: Inline %time**
+
 ```zig
-// Cell 2: Inline %time
 %time 1024 * 1024
 ```
 
+**Cell 3: Replay the last cell's timing breakdown**
+
 ```zig
-// Cell 3: Replay the last cell's timing breakdown
 %time
 ```
 
@@ -448,8 +479,9 @@ You can also use `%time` on one line or alone to replay the previous cell's timi
 
 `%%release` accepts `fast` (default), `safe`, `small`, or `debug`. It compiles in an isolated `<session_dir>/release/` folder while keeping your warm Debug daemon untouched — AND shares your session's live variables & `prelude.zig`!
 
+**Cell 4: Baseline in Debug mode**
+
 ```zig
-// Cell 4: Baseline in Debug mode
 %%time
 var acc: u64 = 0;
 var i: u64 = 1;
@@ -460,8 +492,9 @@ std.mem.doNotOptimizeAway(&acc);
 acc
 ```
 
+**Cell 5: Same loop in ReleaseFast (~8-11x faster run time!)**
+
 ```zig
-// Cell 5: Same loop in ReleaseFast (~8-11x faster run time!)
 %%time
 %%release fast
 var acc: u64 = 0;
@@ -479,18 +512,21 @@ acc
 
 ### 5.3 Configuring Session Compiler Flags (`%flags`)
 
+**Cell 6: Inspect active compiler configuration**
+
 ```zig
-// Cell 6: Inspect active compiler configuration
 %flags
 ```
 
+**Cell 7: Enable ReleaseSafe default + 4-frame reference traces**
+
 ```zig
-// Cell 7: Enable ReleaseSafe default + 4-frame reference traces
 %flags -Doptimize=safe -freference-trace=4
 ```
 
+**Cell 8: Reset back to default fast Debug mode**
+
 ```zig
-// Cell 8: Reset back to default fast Debug mode
 %flags --reset
 ```
 
@@ -503,26 +539,31 @@ Supported `%flags` options:
 
 ---
 
+<a id="c6"></a>
+
 ## ✨ Chapter 6: Formatting, Tab Completion & Hover Docs
 
 ### 6.1 Formatting Code with `%%fmt` and `%fmt`
 
 Powered by `zig fmt --stdin`, supporting both top-level declarations and bare statements:
 
+**Cell 1: Format a messy cell**
+
 ```zig
-// Cell 1: Format a messy cell
 %%fmt
 const   Pair=struct{a:i32,b:i32,};
 fn add(p:Pair)i32{return p.a+p.b;}
 ```
 
+**Cell 2: Format an inline snippet**
+
 ```zig
-// Cell 2: Format an inline snippet
 %fmt var x:i32=1+2; rt.print("{d}\n",.{x});
 ```
 
+**Cell 3: Format all currently persisted prelude.zig declarations**
+
 ```zig
-// Cell 3: Format all currently persisted prelude.zig declarations
 %fmt
 ```
 
@@ -544,6 +585,8 @@ Press **`Tab`** anywhere in JupyterLab — `zigkernel`'s in-process AST engine (
 Place your cursor on any user struct, struct field (`p.x`), function, `rt.*` helper (`rt.displayPng`), `@builtin` (`@intCast`), or magic (`%%release`) and press **`Shift+Tab`** to see its signature, source definition, and documentation in **~1 ms**.
 
 ---
+
+<a id="c7"></a>
 
 ## 💬 Chapter 7: Interactive User Input (`stdin`)
 
@@ -567,6 +610,8 @@ const token = try rt.inputPassword(&secret_buf, "API token: ");
 rt.print("Received token of length {d} bytes.\n", .{token.len});
 ```
 
+<a id="input-errors"></a>
+
 ### 7.3 Graceful Error Handling for `InputError`
 
 ```zig
@@ -582,6 +627,8 @@ rt.print("Using mode: {s}\n", .{answer});
 ```
 
 ---
+
+<a id="c8"></a>
 
 ## 🧱 Chapter 8: Low-Level Persistent Worker Slots (`rt.slot*`)
 
@@ -634,6 +681,8 @@ rt.print("typeHash(A) = 0x{x}\ntypeHash(B) = 0x{x}\ndifferent? {}\n", .{
 
 ---
 
+<a id="c9"></a>
+
 ## 📦 Chapter 9: Standalone Zig 0.17.1 Programs (`pub fn main`)
 
 Any cell defining `pub fn main` runs **verbatim** as a standalone Zig program — great for pasting code directly from Zig 0.17.1 projects or testing `std.process.Init` ("Juicy Main").
@@ -676,6 +725,8 @@ fib35
 
 ---
 
+<a id="c10"></a>
+
 ## 🩺 Chapter 10: Diagnostics, Errors, Panics & Interrupt Recovery
 
 ### 10.1 Clean Line-Mapped Compiler Errors (`CompileError`)
@@ -711,8 +762,9 @@ _ = &idx;
 rt.print("{d}\n", .{arr[idx]});
 ```
 
+**Cell 4: Declarations from earlier cells still work immediately!**
+
 ```zig
-// Cell 4: Declarations from earlier cells still work immediately!
 %vars
 ```
 
@@ -730,9 +782,11 @@ while (true) : (spin +%= 1) {
 
 ---
 
-## 🏆 Chapter 11: End-to-End Mini-Project (Prime Sieve + HTML Table + SVG + PNG)
+<a id="c11"></a>
 
-Run these 4 cells in order to combine persistent state, `%%release fast`, rich HTML/SVG reporting, and pure-Zig PNG rendering in one cohesive notebook!
+## 🏆 Chapter 11: End-to-End Mini-Project (Prime Counter + HTML Table + PNG)
+
+Run these 4 cells in order to combine persistent state, `%%release fast`, rich HTML reporting, and pure-Zig PNG rendering in one cohesive notebook!
 
 ```zig
 // Cell 1: Define reusable PrimeStats struct and trial-division counter (persisted)
@@ -764,8 +818,9 @@ fn countPrimesUpTo(limit: u64) PrimeStats {
 }
 ```
 
+**Cell 2: Run the heavy computation in %%release fast and store the result in a live var!**
+
 ```zig
-// Cell 2: Run the heavy computation in %%release fast and store the result in a live var!
 %%time
 %%release fast
 var stats = countPrimesUpTo(300_000);
@@ -773,11 +828,11 @@ stats
 ```
 
 ```zig
-// Cell 3: Render a styled HTML report table + inline SVG density bar from `stats`!
+// Cell 3: Render a styled HTML report table from `stats`!
 const density_pct = (@as(f64, @floatFromInt(stats.count)) / @as(f64, @floatFromInt(stats.limit))) * 100.0;
 rt.displayHtmlFmt(
     \\<div style="font-family:sans-serif;max-width:420px;border:1px solid #45475a;border-radius:8px;padding:12px;">
-    \\  <h3 style="margin-top:0;color:#f7a41d;">🔢 Prime Sieve Report (ReleaseFast)</h3>
+    \\  <h3 style="margin-top:0;color:#f7a41d;">🔢 Prime Counter Report (ReleaseFast)</h3>
     \\  <table style="width:100%;border-collapse:collapse;">
     \\    <tr><td><b>Search Limit</b></td><td style="text-align:right;">{d}</td></tr>
     \\    <tr><td><b>Primes Found</b></td><td style="text-align:right;"><b>{d}</b></td></tr>
@@ -789,7 +844,7 @@ rt.displayHtmlFmt(
 ```
 
 ```zig
-// Cell 4: Render a 64x64 pure-Zig PNG prime-grid visualization (bright gold = prime, dark navy = composite)!
+// Cell 4: Render a 64x64 pure-Zig PNG prime-grid visualization (bright gold = prime, dark navy = non-prime)!
 fn isPrimeSmall(n: u32) bool {
     if (n < 2) return false;
     var d: u32 = 2;
@@ -859,9 +914,83 @@ try pushU32Be(&zbuf, gpa, std.hash.Adler32.hash(raw));
 
 try pushChunk(&png, gpa, "IDAT", zbuf.items);
 try pushChunk(&png, gpa, "IEND", &.{});
-rt.displayMarkdown("**Prime Map (`0..4095`, gold = prime, navy = composite):**");
+rt.displayMarkdown("**Prime Map (`0..4095`, gold = prime, navy = non-prime):**");
 rt.displayPng(png.items);
 ```
+
+---
+
+<a id="budget"></a>
+
+## 💰 Chapter 12: Track a weekly budget
+
+Build a notebook that answers two questions. How much did you spend, and how much is left? Use whole rupees for this example. For fractional amounts, store the smallest currency unit as an integer.
+
+### 1. Set the opening balance
+
+```zig
+var weekly_limit: i64 = 5000;
+var spent: i64 = 0;
+weekly_limit - spent
+```
+
+Expect **5000**. This cell initializes the running total. Run it again only when you intend to start the week over.
+
+### 2. Record two purchases
+
+```zig
+spent += 850;
+spent += 350;
+spent
+```
+
+Expect **1200**. Rerunning this cell records both purchases again. If you do that by accident, rerun Cell 1 and then Cell 2 once.
+
+### 3. Make the calculation reusable
+
+```zig
+fn remaining(limit: i64, used: i64) i64 {
+    return limit - used;
+}
+remaining(weekly_limit, spent)
+```
+
+Expect **3800**. A signed integer lets the same function show a negative balance when you overspend.
+
+### 4. Render a report
+
+```zig
+rt.displayHtmlFmt(
+    "<h3>Weekly budget</h3><p>Spent: Rs {d}</p><p>Left: <b>Rs {d}</b></p>",
+    .{ spent, remaining(weekly_limit, spent) },
+);
+```
+
+You should see a heading and two amounts. The report shows a snapshot. Run this cell again after changing the balance.
+
+### 5. Check the effect of a larger purchase
+
+```zig
+spent += 4000;
+remaining(weekly_limit, spent)
+```
+
+Expect **−200**. Rerun **only Cell 4**. The report should now show **Rs 5200** spent and **Rs -200** left.
+
+### 6. Correct a mistake and verify it
+
+```zig
+spent -= 4000;
+remaining(weekly_limit, spent)
+```
+
+You are back to **3800**. Run the following in its own cell and find `spent` and `remaining` in the session listing.
+
+```zig
+%vars
+```
+
+**Try it yourself.** Change the limit to 6000 and run Cells 1–3 in order. The balance should be 4800. For a notebook you can replay safely, replace incremental purchases with `spent = 850 + 350;` and try running that cell twice.
 
 ---
 

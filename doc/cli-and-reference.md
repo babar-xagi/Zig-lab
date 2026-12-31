@@ -6,6 +6,17 @@
 
 ---
 
+## 🧭 Where to type each command
+
+| Location | Example | What it tells you |
+| --- | --- | --- |
+| Terminal, from the project root | `./zigkernel/zig-out/bin/zigkernel --check-zig` | Which compiler the kernel will use |
+| Notebook, one command per cell | `%vars` | Which declarations and variables are available |
+| Notebook, first line above Zig code | `%%time` | How long compilation and execution took |
+| Notebook, inside Zig code | `rt.displayMarkdown("**Ready**");` | Whether rich output reaches the frontend |
+
+The commands below assume that `zigkernel` is on your shell path. For a local build, substitute `./zigkernel/zig-out/bin/zigkernel` from the project root.
+
 ## 1. 💻 Command-Line Interface (`zigkernel`)
 
 ```bash
@@ -139,6 +150,8 @@ Every wrapped cell automatically imports `const std = @import("std");` and `cons
 
 ---
 
+<a id="errors"></a>
+
 ## 6. 🚨 Jupyter Error Names (`ename`)
 
 | `ename` | When It Happens | Recovery Behavior |
@@ -153,6 +166,8 @@ Every wrapped cell automatically imports `const std = @import("std");` and `cons
 
 ---
 
+<a id="troubleshooting"></a>
+
 ## 7. 🔧 Troubleshooting Matrix
 
 | Symptom | Likely Cause | Fix |
@@ -161,6 +176,6 @@ Every wrapped cell automatically imports `const std = @import("std");` and `cons
 | `error: Failed to execute Zig compiler 'zig': FileNotFound` | `~/.local/bin` is not in `PATH` when JupyterLab launches. | Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile, or verify `~/.local/bin/zig` exists (`zigkernel` also checks `$HOME/.local/bin/zig` automatically). |
 | JupyterLab shows `"ZigLab (Zig 0.17)"` instead of `"Zig"` | Legacy Python kernelspec is selected instead of native `zigkernel`. | Run `./zigkernel/zig-out/bin/zigkernel --install` and choose **"Zig"** in the JupyterLab launcher. |
 | `StaleVariableError: Stale variable 'p'...` | You redefined a `struct`/`enum`/`union` that `p` depends on (or the worker restarted after a panic/interrupt). | Re-initialize the variable (`var p = ...;`) or run `%reset` to start fresh. |
-| `error.StdinNotAllowed` from `rt.input` | Cell executed in non-interactive mode (`allow_stdin=false`, e.g., `nbconvert` or headless test). | Handle `error.StdinNotAllowed` with a fallback default (see [Cookbook §7.3](cookbook.md#73-graceful-error-handling-for-inputerror)). |
+| `error.StdinNotAllowed` from `rt.input` | Cell executed in non-interactive mode (`allow_stdin=false`, e.g., `nbconvert` or headless test). | Handle `error.StdinNotAllowed` with a fallback default (see [Cookbook §7.3](cookbook.md#input-errors)). |
 | First cell takes ~1.8 s | One-time Zig `std` + compiler daemon warmup for the new kernel session. | Normal! Subsequent edits run in **~35–50 ms** and identical re-runs in **~2 ms**. |
 | Leftover `/dev/shm/zigkernel-*` after `SIGKILL` to Jupyter itself | Kernel was hard-killed without receiving `shutdown_request`. | Safe to clean anytime with `rm -rf /dev/shm/zigkernel-* /tmp/zigkernel-*`. |
